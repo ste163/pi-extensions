@@ -5,9 +5,9 @@ is launched with its working directory inside this repository.
 
 There is **no build step**. Pi loads extensions through `jiti`, which runs `.ts`
 files directly. Nothing here is compiled, bundled, or copied: the files in
-`packages/` are the files pi runs through the symlinks the dotfiles repository
-creates. Verification (typecheck, lint, format, test) is the only thing that
-happens before code is done.
+`packages/` are the files pi runs, through symlinks created by
+[`dotfiles`](https://github.com/ste163/dotfiles). Verification (typecheck, lint,
+format, test) is the only thing that happens before code is done.
 
 ## Layout rule
 

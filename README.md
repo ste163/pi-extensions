@@ -1,13 +1,13 @@
 # pi-extensions
 
-Every pi extension I maintain, in one workspace. No build step: pi loads the
-TypeScript files directly, so the files in this repository are the files pi runs.
+pi extensions and durable agents, in one workspace. No build step: pi loads the
+TypeScript files directly, so the files here are the files pi runs.
 
 ## Layout
 
 ```text
 packages/<name>/       one extension per package, isolated from the others
-android/               the pi-to-go app, outside the workspace
+pi-durable/            durable agents, outside the packages workspace
 scripts/hooks/         the verification script
 ```
 
@@ -38,7 +38,8 @@ bash scripts/hooks/verify.sh pi-to-go
 
 ## Installing into pi
 
-The dotfiles repository owns the symlinks; this repository only holds the code.
+[`dotfiles`](https://github.com/ste163/dotfiles) owns the symlinks; this repository
+holds only the code.
 `install.sh` there links `.pi/extensions/<name>` to
 `packages/<name>`, reading `PI_EXTENSIONS_DIR` (default
 `$HOME/Github/pi-extensions`).
