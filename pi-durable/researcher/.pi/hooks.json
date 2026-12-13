@@ -1,0 +1,8 @@
+{
+  "agent_settled": {
+    "command": "sh ../../../scripts/hooks/verify.sh pi-durable/researcher",
+    "when": "dirty",
+    "paths": ["src/**", "package.json", "tsconfig.json", "node.config.json"],
+    "status": "Verification"
+  }
+}

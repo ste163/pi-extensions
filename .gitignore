@@ -1,0 +1,9 @@
+node_modules/
+coverage/
+*.log
+packages/pi-to-go/config.json
+packages/pi-to-go/runtime/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
