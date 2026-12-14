@@ -62,8 +62,9 @@ const SEAMS = [
   "notify",
   "now",
   "probeSocket",
-  "readConfigText",
+  "probeTcp",
   "readFile",
+  "readSettingsText",
   "setTimer",
   "spawn",
 ];
@@ -93,6 +94,7 @@ interface Recorder {
   events: string[];
   spawns: { command: string; args: readonly string[]; detached: boolean; stdio: string }[];
   probes: string[];
+  tcpProbes: { host: string; port: number }[];
   reads: string[];
   connects: string[];
   socketPaths: string[];
@@ -106,6 +108,7 @@ const recorder = (): Recorder => ({
   events: [],
   spawns: [],
   probes: [],
+  tcpProbes: [],
   reads: [],
   connects: [],
   socketPaths: [],
@@ -118,6 +121,8 @@ const recorder = (): Recorder => ({
 /** The knobs a spec turns between launcher calls. */
 interface World {
   probeOk: boolean;
+  /** True when the hub's bind address and port accept a connection. */
+  portTaken: boolean;
   /** Contents of the hub log; null means the file is not there and the read rejects. */
   logText: string | null;
   /** Resolved address of the advertised name; null means a hard non-resolution. */
@@ -141,9 +146,11 @@ const launcherOptions = (overrides: Partial<LauncherOptions> = {}): LauncherOpti
   args: ARGV,
   socketPath: SOCKET,
   logPath: LOG,
+  bindHost: baseConfig.bindHost,
   advertiseName: HOST,
   port: 4599,
   spawnWaitMs: 3000,
+  maxSpawnAttempts: TUNING.maxSpawnAttempts,
   retryMs: 2000,
   backoffStartMs: 5000,
   backoffMaxMs: 60_000,
@@ -155,6 +162,7 @@ const setup = (overrides: Partial<LauncherOptions> = {}): Fixture => {
   const h = recorder();
   const world: World = {
     probeOk: false,
+    portTaken: false,
     logText: "",
     lookupAddress: "127.0.0.1",
     spawnThrows: null,
@@ -187,6 +195,10 @@ const setup = (overrides: Partial<LauncherOptions> = {}): Fixture => {
       h.events.push("probe");
       h.probes.push(socketPath);
       return world.probeOk ? { ok: true } : { ok: false, error: "ECONNREFUSED" };
+    },
+    probeTcp: async (host, port) => {
+      h.tcpProbes.push({ host, port });
+      return world.portTaken;
     },
     connectSocket: (socketPath) => {
       h.events.push(`connectSocket:${socketPath}`);
@@ -222,9 +234,10 @@ const setup = (overrides: Partial<LauncherOptions> = {}): Fixture => {
       if (world.logText === null) throw new Error("ENOENT");
       return world.logText;
     },
-    readConfigText: () => CONFIG_TEXT,
+    readSettingsText: () => SETTINGS_TEXT,
     host: {
-      cwd: "/repo",
+      agentDir: "/home/sam/.pi/agent",
+      homeDir: "/home/sam",
       execPath: COMMAND,
       nodeMajor: 24,
       pid: 4242,
@@ -277,13 +290,9 @@ const failures = (f: Fixture): string[] =>
 
 const messages = (f: Fixture): string[] => f.h.notifies.map((note) => note.message);
 
-/** The config file text the injected reader answers with. */
-const CONFIG_TEXT = JSON.stringify({
-  port: 4700,
-  socket: "/repo/runtime/hub.sock",
-  log: "/repo/runtime/hub.log",
-  bind: "192.0.2.10",
-  advertise: "192.0.2.10",
+/** The machine settings text the injected reader answers with. */
+const SETTINGS_TEXT = JSON.stringify({
+  "pi-to-go": { port: 4700, bind: "192.0.2.10", advertise: "192.0.2.10" },
 });
 
 test("construction touches no seam: no probe, no spawn, no connect, no notify, no timer ", () => {
@@ -300,6 +309,42 @@ test("the spec's seams are `deps.ts`'s seam set exactly, with no unlink and no k
   assert.deepEqual(Object.keys(defaultDeps()).toSorted(), SEAMS);
   assert.equal(Object.hasOwn(defaultDeps(), "unlink"), false, "no unlink seam exists");
   assert.equal(Object.hasOwn(defaultDeps(), "kill"), false, "no kill seam exists");
+});
+
+test("a taken port stops the first spawn and reports it once", async () => {
+  const f = setup();
+  f.world.portTaken = true;
+  await f.launcher.start();
+  assert.deepEqual(f.h.spawns, [], "a held port never gets a spawn");
+  assert.deepEqual(f.h.tcpProbes, [{ host: baseConfig.bindHost, port: 4599 }]);
+  assert.equal(f.launcher.canSpawn, false);
+  assert.equal(f.launcher.failureReason, "port 4599 is already in use");
+  assert.deepEqual(failures(f), ["pi-to-go: api-hub failed — port 4599 is already in use"]);
+  await f.launcher.retryTick();
+  assert.deepEqual(f.h.spawns, [], "a stopped launcher never spawns on a tick");
+});
+
+test("a tick that finds the port taken spawns nothing and stops", async () => {
+  const f = setup();
+  await f.launcher.start();
+  assert.equal(f.h.spawns.length, 1, "the first spawn found a free port");
+  f.world.portTaken = true;
+  await f.launcher.retryTick();
+  assert.equal(f.h.spawns.length, 1, "the held port gets no second spawn");
+  assert.equal(f.launcher.canSpawn, false);
+  assert.deepEqual(failures(f), ["pi-to-go: api-hub failed — port 4599 is already in use"]);
+});
+
+test("the launcher stops after maxSpawnAttempts and canSpawn turns false", async () => {
+  const f = setup();
+  await f.launcher.start();
+  await f.launcher.retryTick();
+  await f.launcher.retryTick();
+  assert.equal(f.h.spawns.length, TUNING.maxSpawnAttempts);
+  assert.equal(f.launcher.attempts, TUNING.maxSpawnAttempts);
+  assert.equal(f.launcher.canSpawn, false);
+  await f.launcher.retryTick();
+  assert.equal(f.h.spawns.length, TUNING.maxSpawnAttempts, "the budget is final");
 });
 
 test("a live hub is probed first and reused: connect with no spawn, ready toast once ", async () => {

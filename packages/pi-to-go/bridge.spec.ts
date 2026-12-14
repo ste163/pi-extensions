@@ -39,13 +39,9 @@ const usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-/** A resolved config, spelled out: the file's five values plus the tuning constants. */
-const CONFIG_TEXT = JSON.stringify({
-  port: 4700,
-  socket: "/repo/runtime/hub.sock",
-  log: "/repo/runtime/hub.log",
-  bind: "192.0.2.10",
-  advertise: "192.0.2.10",
+/** The machine settings text the injected reader answers with. */
+const SETTINGS_TEXT = JSON.stringify({
+  "pi-to-go": { port: 4700, bind: "192.0.2.10", advertise: "192.0.2.10" },
 });
 
 const config = (overrides: Partial<PiToGoConfig> = {}): PiToGoConfig => ({
@@ -264,9 +260,11 @@ const recordDeps = (h5: Harness5, accepts = Number.POSITIVE_INFINITY): void => {
     lookup: async () => ({ address: "127.0.0.1", family: 4 }),
     mkdir: async () => {},
     readFile: async () => "",
-    readConfigText: () => CONFIG_TEXT,
+    probeTcp: async () => false,
+    readSettingsText: () => SETTINGS_TEXT,
     host: {
-      cwd: "/repo",
+      agentDir: "/home/sam/.pi/agent",
+      homeDir: "/home/sam",
       execPath: "/usr/local/bin/node",
       nodeMajor: 24,
       pid: 4242,

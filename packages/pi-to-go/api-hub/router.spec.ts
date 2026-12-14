@@ -218,25 +218,23 @@ function calls(): Calls {
 }
 
 interface FakeOptions {
-  cwd?: string;
-  configText?: string;
+  settingsMissing?: boolean;
+  settingsText?: string;
   httpError?: Error;
   netError?: Error;
   probeOk?: boolean;
   logWriteFails?: boolean;
 }
 
-const SCRATCH = "/scratch";
-const SOCKET = `${SCRATCH}/api-hub.sock`;
-const LOG = `${SCRATCH}/logs/api-hub.log`;
+const HOME = "/home/sam";
+const AGENT_DIR = `${HOME}/.pi/agent`;
+const SETTINGS_PATH = `${AGENT_DIR}/settings.json`;
+const STATE = `${HOME}/.pi-to-go`;
+const SOCKET = `${STATE}/hub.sock`;
+const LOG = `${STATE}/hub.log`;
 
-const SCRATCH_CWD = SCRATCH;
-const CONFIG_TEXT = JSON.stringify({
-  port: 4599,
-  socket: SOCKET,
-  log: LOG,
-  bind: "192.0.2.5",
-  advertise: "192.0.2.10",
+const SETTINGS_TEXT = JSON.stringify({
+  "pi-to-go": { port: 4599, bind: "192.0.2.5", advertise: "192.0.2.10" },
 });
 
 const WEB_FILES: Record<string, string> = {
@@ -349,10 +347,12 @@ function fakeDeps(record: Calls, options: FakeOptions = {}): HubDeps {
       const text = WEB_FILES[path];
       return text === undefined ? null : { size: text.length, isFile: true };
     },
-    cwd: () => options.cwd ?? SCRATCH_CWD,
-    readConfigText: (path) => {
-      if (!path.startsWith(SCRATCH)) throw new Error(`ENOENT: no such file, open '${path}'`);
-      return options.configText ?? CONFIG_TEXT;
+    agentDir: AGENT_DIR,
+    homeDir: HOME,
+    readSettingsText: (path) => {
+      if (path !== SETTINGS_PATH || options.settingsMissing === true)
+        throw new Error(`ENOENT: no such file, open '${path}'`);
+      return options.settingsText ?? SETTINGS_TEXT;
     },
   };
 }
@@ -370,6 +370,7 @@ const config: PiToGoConfig = {
   keepaliveMs: 15,
   spawnWaitMs: 3000,
   retryMs: 2000,
+  maxSpawnAttempts: TUNING.maxSpawnAttempts,
   backoffStartMs: 5000,
   backoffMaxMs: 60000,
   graceMs: 30,
@@ -377,6 +378,7 @@ const config: PiToGoConfig = {
   sseQueueFrames: 3,
   historyTurns: 40,
   viewTailChars: 800,
+  logMaxBytes: TUNING.logMaxBytes,
   socketPath: SOCKET,
   logPath: LOG,
   protocol: PROTOCOL,
@@ -621,8 +623,7 @@ test("the startup order is directory, TCP bind, probe, unlink, socket bind, chmo
   const outcome = await start(fakeDeps(record));
   assert.equal(outcome.ok, true);
   const expected = [
-    `mkdir:${SCRATCH}:700`,
-    `mkdir:${SCRATCH}/logs:700`,
+    `mkdir:${STATE}:700`,
     "listenTcp:4599@192.0.2.5",
     `probe:${SOCKET}`,
     `unlink:${SOCKET}`,
@@ -646,26 +647,26 @@ test("a taken port exits nonzero with the reason in the log, before any socket w
   });
   assert.deepEqual(record.exits, [1]);
   assert.deepEqual(record.logs, [`api-hub failed — ${error.message}`]);
-  assert.deepEqual(record.order, [`mkdir:${SCRATCH}:700`, `mkdir:${SCRATCH}/logs:700`, "exit:1"]);
+  assert.deepEqual(record.order, [`mkdir:${STATE}:700`, "exit:1"]);
 });
 
-test("a missing config file refuses on stderr and exits", async () => {
+test("a missing settings file refuses on stderr and exits", async () => {
   const record = calls();
-  const outcome = await start(fakeDeps(record, { cwd: "/no-config-here" }));
+  const outcome = await start(fakeDeps(record, { settingsMissing: true }));
   assert.equal(outcome.ok, false);
   assert.deepEqual(record.exits, [1]);
   assert.equal(record.errors.length, 1, JSON.stringify(record.errors));
   assert.ok(
-    record.errors[0]?.startsWith("api-hub failed — no config at /no-config-here/"),
+    record.errors[0]?.startsWith(`api-hub failed — no settings at ${SETTINGS_PATH}`),
     String(record.errors[0]),
   );
   // Nothing bound, nothing unlinked, no directory invented: only the exit.
   assert.deepEqual(record.order, ["exit:1"]);
 });
 
-test("an invalid config file refuses on stderr and exits", async () => {
+test("an invalid settings file refuses on stderr and exits", async () => {
   const record = calls();
-  const outcome = await start(fakeDeps(record, { configText: "{" }));
+  const outcome = await start(fakeDeps(record, { settingsText: "{" }));
   assert.equal(outcome.ok, false);
   assert.deepEqual(record.exits, [1]);
   assert.ok(record.errors[0]?.includes("is not valid JSON"), String(record.errors[0]));
@@ -709,10 +710,10 @@ test("modes: the state directory is 0700 and the socket is chmodded 0600 explici
   assert.equal(outcome.ok, true);
   const chmodStep = record.order.find((step) => step.startsWith(`chmod:${SOCKET}`));
   assert.equal(chmodStep, `chmod:${SOCKET}:600`);
-  assert.equal(record.order.filter((step) => step.startsWith("mkdir:")).length, 2);
+  assert.equal(record.order.filter((step) => step.startsWith("mkdir:")).length, 1);
   assert.deepEqual(
     record.order.filter((step) => step.startsWith("mkdir:")).map((step) => step.slice(-3)),
-    ["700", "700"],
+    ["700"],
   );
 });
 

@@ -8,25 +8,35 @@ page and an HTTP API on the LAN; each attached pi session is a **harness**.
 
 ## Setup
 
-Write `.pi/extensions/pi-to-go/config.json` under the working directory of the pi
-session. All five keys are required:
+Add the `pi-to-go` namespace to pi's settings once per machine. All three keys
+are required:
 
 ```json
 {
-  "port": 4599,
-  "socket": "/absolute/path/to/runtime/hub.sock",
-  "log": "/absolute/path/to/runtime/hub.log",
-  "bind": "192.0.2.10",
-  "advertise": "192.0.2.10"
+  "pi-to-go": {
+    "port": 4599,
+    "bind": "192.0.2.10",
+    "advertise": "192.0.2.10"
+  }
 }
 ```
 
-`bind` is an interface address, never `0.0.0.0`, and `advertise` is the address
-clients dial — both are addresses, so nothing has to resolve for a phone to reach the hub. There are no defaults and no environment variables: a missing or
-invalid file leaves the bridge inactive and exits the hub with the reason.
+The file is `<agentDir>/settings.json`, where `<agentDir>` is
+`PI_CODING_AGENT_DIR` when set and `~/.pi/agent` otherwise. `bind` is an
+interface address, never `0.0.0.0`, and `advertise` is the address clients dial —
+both are addresses, so nothing has to resolve for a phone to reach the hub.
+There are no defaults for these three values: a missing or invalid namespace
+throws when the extension loads, and an api-hub that cannot read it exits with
+the reason in its log.
 
-Then run `pi`. The extension starts the hub if none is listening and registers
-the harness.
+The socket (`~/.pi-to-go/hub.sock`) and log (`~/.pi-to-go/hub.log`) are product
+paths, not configuration. One hub serves every session on the machine, so no
+repository carries a config file and every repository works the same way. A
+session starts at most three hubs, stops when a port is already held, and the
+log resets when it reaches 10 MiB.
+
+Then run `pi` anywhere. The extension starts the hub if none is listening and
+registers the harness.
 
 ## Using it
 

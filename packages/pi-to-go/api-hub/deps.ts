@@ -26,6 +26,7 @@ import {
   readFile as fsReadFile,
   stat as fsStat,
   unlink as fsUnlink,
+  writeFile as fsWriteFile,
 } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
@@ -34,6 +35,9 @@ import {
   type Server as NetServer,
   type Socket as NetSocket,
 } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { TUNING } from "../config.ts";
 
 /** Mode of the runtime state directory the hub creates. */
 export const HUB_DIR_MODE = 0o700;
@@ -41,6 +45,25 @@ export const HUB_DIR_MODE = 0o700;
 export const HUB_FILE_MODE = 0o600;
 /** Budget for one connect-probe of the socket path. */
 export const HUB_PROBE_TIMEOUT_MS = 1000;
+
+/** One log line, with the decision the cap forces. */
+interface CappedLogLine {
+  /** True when the file must be reset instead of appended to. */
+  truncate: boolean;
+  /** The line with its newline, exactly as the file receives it. */
+  text: string;
+}
+
+/**
+ * Decide whether one line fits the log budget. A full log is reset to this line
+ * alone, so an endlessly failing hub can never grow the file past the cap.
+ */
+export function capLog(existingBytes: number, line: string, maxBytes: number): CappedLogLine {
+  const text = `${line}\n`;
+  return existingBytes + Buffer.byteLength(text, "utf8") > maxBytes
+    ? { truncate: true, text }
+    : { truncate: false, text };
+}
 
 /** Monotonic-enough clock for uptime, frame `at` values and timers. */
 export type Clock = () => number;
@@ -90,14 +113,8 @@ export interface FileStat {
 /** Stat seam: the static handler needs "exists and is a file", never a listing. */
 export type StatFile = (path: string) => Promise<FileStat | null>;
 
-/** Environment reader; the `PI_TO_GO_*` overrides come through it. */
-
-/** Home-directory reader — the default socket and log paths hang off it. */
-/** `process.cwd` reader: the config file is resolved against it. */
-export type ReadCwd = () => string;
-
-/** Synchronous config read: resolution happens before the hub binds anything. */
-export type ReadConfigText = (path: string) => string;
+/** Synchronous settings read: resolution happens before the hub binds anything. */
+export type ReadSettingsText = (path: string) => string;
 
 /**
  * One bridge connection: JSONL over a unix socket. `write` takes a complete
@@ -185,8 +202,11 @@ export interface HubDeps {
   createNetServer: CreateNetServer;
   readFile: ReadFile;
   statFile: StatFile;
-  cwd: ReadCwd;
-  readConfigText: ReadConfigText;
+  /** pi's agent directory: `PI_CODING_AGENT_DIR` or `~/.pi/agent`. */
+  agentDir: string;
+  /** Home directory the `~/.pi-to-go` state paths hang off. */
+  homeDir: string;
+  readSettingsText: ReadSettingsText;
 }
 
 function wrapSocket(socket: NetSocket): HubSocket {
@@ -371,7 +391,15 @@ export function defaultHubDeps(): HubDeps {
       process.stderr.write(`${line}\n`);
     },
     appendLog: async (path, line) => {
-      await appendFile(path, `${line}\n`, { mode: HUB_FILE_MODE, encoding: "utf8" });
+      const existing = await fsStat(path)
+        .then((stats) => stats.size)
+        .catch(() => 0);
+      const capped = capLog(existing, line, TUNING.logMaxBytes);
+      if (capped.truncate) {
+        await fsWriteFile(path, capped.text, { mode: HUB_FILE_MODE, encoding: "utf8" });
+        return;
+      }
+      await appendFile(path, capped.text, { mode: HUB_FILE_MODE, encoding: "utf8" });
     },
     mkdir: async (path, mode) => {
       await fsMkdir(path, { recursive: true, mode });
@@ -412,7 +440,8 @@ export function defaultHubDeps(): HubDeps {
         return null;
       }
     },
-    cwd: () => process.cwd(),
-    readConfigText: (path) => readFileSync(path, "utf8"),
+    agentDir: process.env["PI_CODING_AGENT_DIR"] ?? join(homedir(), ".pi", "agent"),
+    homeDir: homedir(),
+    readSettingsText: (path) => readFileSync(path, "utf8"),
   };
 }

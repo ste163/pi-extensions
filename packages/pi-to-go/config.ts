@@ -1,18 +1,22 @@
 /**
- * pi-to-go configuration: one required config file per working directory, the
- * product tuning constants, the api-hub argv and entry-path resolver, and the mode
- * gate.
+ * pi-to-go configuration: the machine-level `pi-to-go` namespace in pi's settings,
+ * the product tuning constants, the state paths under `~/.pi-to-go`, the api-hub
+ * argv and entry-path resolver, and the mode gate.
  *
- * There are no environment variables and no built-in environment values. The
- * environment — port, socket, log, bind address, advertised name — comes from
- * `.pi/extensions/pi-to-go/config.json` under the pi session's working directory,
- * and a missing or invalid file is a refusal, never a fallback: a bridge or hub that
- * silently invented a port would bind somewhere unpredictable and fight the next
- * process that did the same.
+ * The environment — port, bind address, advertised name — comes from the
+ * `pi-to-go` namespace in `<agentDir>/settings.json`. The agent directory is pi's
+ * own: `PI_CODING_AGENT_DIR` when set, otherwise `~/.pi/agent`. A missing or
+ * invalid namespace is a refusal, never a fallback: a bridge or hub that silently
+ * invented a port would bind somewhere unpredictable and fight the next process
+ * that did the same.
+ *
+ * Socket and log are not configuration. They are product paths under
+ * `~/.pi-to-go`, shared by every session on the machine, so one hub serves every
+ * project without a file in any repository.
  *
  * Bridge and api-hub both import this file, so it imports no pi module and no bridge
  * module — only `wire.ts` (for the protocol tag) and `node:path`/`node:url`, which
- * read nothing. The file read arrives as a parameter, so a spec needs no disk.
+ * read nothing. The settings read arrives as a parameter, so a spec needs no disk.
  */
 
 import { join } from "node:path";
@@ -35,30 +39,34 @@ export const NODE_COMMAND = "node";
 /** Flag that enables type stripping on Node majors that need it. */
 export const TYPE_STRIP_FLAG = "--experimental-strip-types";
 
-/**
- * The config file's location, relative to the working directory of the pi session
- * (or of the api-hub process). The same expression therefore names the file a user
- * writes for a repo and the file a test run writes for its own scratch directory.
- */
-export const CONFIG_RELATIVE_PATH = ".pi/extensions/pi-to-go/config.json";
+/** Namespace the environment lives under in pi's settings file. */
+const SETTINGS_NAMESPACE = "pi-to-go";
 
-/** The five keys the file must carry, in the order the refusal messages list them. */
-export const ENVIRONMENT_KEYS = ["port", "socket", "log", "bind", "advertise"] as const;
+/** The settings file under pi's agent directory. */
+const SETTINGS_FILE = "settings.json";
 
-/** One required key of the config file. */
+/** Runtime state directory under the home directory, shared by every session. */
+const STATE_DIR = ".pi-to-go";
+
+/** api-hub unix socket, relative to `STATE_DIR`. */
+const SOCKET_FILE = "hub.sock";
+
+/** api-hub log, relative to `STATE_DIR`. */
+const LOG_FILE = "hub.log";
+
+/** The three keys the namespace must carry, in the order the refusal messages list them. */
+export const ENVIRONMENT_KEYS = ["port", "bind", "advertise"] as const;
+
+/** One required key of the settings namespace. */
 export type EnvironmentKey = (typeof ENVIRONMENT_KEYS)[number];
 
 /**
  * The environment: everything a specific machine decides. No value here is derived,
- * defaulted or guessed — each is spelled in the config file.
+ * defaulted or guessed — each is spelled in the settings namespace.
  */
 export interface Environment {
   /** TCP port the api-hub binds and advertises. */
   port: number;
-  /** api-hub unix socket, absolute. */
-  socketPath: string;
-  /** api-hub log file, absolute. */
-  logPath: string;
   /** Interface address the hub binds; never `0.0.0.0`. */
   bindHost: string;
   /** Address the hub advertises: what the page prints and what a client dials. */
@@ -74,6 +82,7 @@ export const TUNING = {
   keepaliveMs: 15000,
   spawnWaitMs: 3000,
   retryMs: 2000,
+  maxSpawnAttempts: 3,
   backoffStartMs: 5000,
   backoffMaxMs: 60000,
   graceMs: 5000,
@@ -81,14 +90,20 @@ export const TUNING = {
   sseQueueFrames: 1000,
   historyTurns: 40,
   viewTailChars: 800,
+  logMaxBytes: 10_485_760,
 } as const;
 
-/** Fully resolved runtime configuration: the environment plus the tuning constants. */
+/** Fully resolved runtime configuration: the environment, state paths and tuning. */
 export interface PiToGoConfig extends Environment {
+  /** api-hub unix socket, derived from the home directory. */
+  socketPath: string;
+  /** api-hub log file, derived from the home directory. */
+  logPath: string;
   batchMs: number;
   keepaliveMs: number;
   spawnWaitMs: number;
   retryMs: number;
+  maxSpawnAttempts: number;
   backoffStartMs: number;
   backoffMaxMs: number;
   graceMs: number;
@@ -96,10 +111,11 @@ export interface PiToGoConfig extends Environment {
   sseQueueFrames: number;
   historyTurns: number;
   viewTailChars: number;
+  logMaxBytes: number;
   protocol: string;
 }
 
-/** A config refusal: the file is absent, unreadable, unparsable, or wrong in a key. */
+/** A config refusal: the settings are absent, unreadable, unparsable, or wrong in a key. */
 export class ConfigError extends Error {
   readonly key: string | undefined;
   readonly path: string | undefined;
@@ -112,19 +128,19 @@ export class ConfigError extends Error {
   }
 }
 
-/** Absolute path of the config file for a working directory. */
-export function configPath(cwd: string): string {
-  return join(cwd, CONFIG_RELATIVE_PATH);
+/** Absolute path of pi's settings file for an agent directory. */
+function settingsPath(agentDir: string): string {
+  return join(agentDir, SETTINGS_FILE);
 }
 
 /** Read a whole UTF-8 file; the seam a spec replaces so no spec touches disk. */
-export type ReadConfigFile = (path: string) => string;
+type ReadSettingsFile = (path: string) => string;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
- * Validate one parsed object into an `Environment`.
+ * Validate one parsed settings object into an `Environment`.
  *
  * Every key is required and every unknown key is refused: a typo that silently did
  * nothing would leave a hub on a port nobody expected, which is the failure this
@@ -132,19 +148,36 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  */
 function validateEnvironment(path: string, parsed: unknown): Environment {
   if (!isRecord(parsed)) {
-    throw new ConfigError(`config at ${path} is not a JSON object`, undefined, path);
+    throw new ConfigError(`settings at ${path} is not a JSON object`, undefined, path);
   }
-  for (const key of Object.keys(parsed)) {
+  const namespace = parsed[SETTINGS_NAMESPACE];
+  if (!isRecord(namespace)) {
+    throw new ConfigError(
+      `settings at ${path} has no ${JSON.stringify(SETTINGS_NAMESPACE)} object`,
+      SETTINGS_NAMESPACE,
+      path,
+    );
+  }
+  const qualified = (key: string): string => `${SETTINGS_NAMESPACE}.${key}`;
+  for (const key of Object.keys(namespace)) {
     if (!(ENVIRONMENT_KEYS as readonly string[]).includes(key)) {
-      throw new ConfigError(`config at ${path} has unknown key ${JSON.stringify(key)}`, key, path);
+      throw new ConfigError(
+        `settings at ${path} has unknown key ${JSON.stringify(qualified(key))}`,
+        qualified(key),
+        path,
+      );
     }
   }
   for (const key of ENVIRONMENT_KEYS) {
-    if (!(key in parsed)) {
-      throw new ConfigError(`config at ${path} is missing ${JSON.stringify(key)}`, key, path);
+    if (!(key in namespace)) {
+      throw new ConfigError(
+        `settings at ${path} is missing ${JSON.stringify(qualified(key))}`,
+        qualified(key),
+        path,
+      );
     }
   }
-  const rawPort = parsed["port"];
+  const rawPort = namespace["port"];
   if (
     typeof rawPort !== "number" ||
     !Number.isInteger(rawPort) ||
@@ -152,59 +185,60 @@ function validateEnvironment(path: string, parsed: unknown): Environment {
     rawPort > 65535
   ) {
     throw new ConfigError(
-      `config at ${path} has port ${JSON.stringify(rawPort)}: expected 1-65535`,
-      "port",
+      `settings at ${path} has port ${JSON.stringify(rawPort)}: expected 1-65535`,
+      qualified("port"),
       path,
     );
   }
   const text = (key: Exclude<EnvironmentKey, "port">): string => {
-    const value = parsed[key];
+    const value = namespace[key];
     if (typeof value !== "string" || value.trim() === "") {
       throw new ConfigError(
-        `config at ${path} has ${key} ${JSON.stringify(value)}: expected a non-empty string`,
-        key,
+        `settings at ${path} has ${key} ${JSON.stringify(value)}: expected a non-empty string`,
+        qualified(key),
         path,
       );
     }
     return value;
   };
-  return {
-    port: rawPort,
-    socketPath: text("socket"),
-    logPath: text("log"),
-    bindHost: text("bind"),
-    advertiseHost: text("advertise"),
-  };
+  return { port: rawPort, bindHost: text("bind"), advertiseHost: text("advertise") };
 }
 
 /**
- * Resolve the runtime configuration for a working directory.
+ * Resolve the runtime configuration for an agent directory and home directory.
  *
- * The file is required. There is no default port, no socket path derived from a
- * home directory, and no address sniffed from the machine's interfaces: those are
- * exactly the values a process must not guess.
+ * The namespace is required. There is no default port, no interface scan and no
+ * address sniffed from the machine: those are exactly the values a process must not
+ * guess. Socket and log are derived here, because they are product paths: the
+ * bridge must know the socket before any hub exists, and the hub owns creating it.
  */
-export function loadConfig(cwd: string, readFile: ReadConfigFile): PiToGoConfig {
-  const path = configPath(cwd);
+export function loadConfig(
+  readSettings: ReadSettingsFile,
+  agentDir: string,
+  homeDir: string,
+): PiToGoConfig {
+  const path = settingsPath(agentDir);
   let text: string;
   try {
-    text = readFile(path);
+    text = readSettings(path);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new ConfigError(
-      `no config at ${path}: create it with ${ENVIRONMENT_KEYS.join(", ")} (${reason})`,
-      undefined,
-      path,
-    );
+    throw new ConfigError(`no settings at ${path}: ${reason}`, undefined, path);
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new ConfigError(`config at ${path} is not valid JSON: ${reason}`, undefined, path);
+    throw new ConfigError(`settings at ${path} is not valid JSON: ${reason}`, undefined, path);
   }
-  return { ...validateEnvironment(path, parsed), ...TUNING, protocol: PROTOCOL };
+  return {
+    ...validateEnvironment(path, parsed),
+    socketPath: join(homeDir, STATE_DIR, SOCKET_FILE),
+    logPath: join(homeDir, STATE_DIR, LOG_FILE),
+    ...TUNING,
+    protocol: PROTOCOL,
+  };
 }
 
 /** pi's run modes, as a local literal union: this file is forbidden from importing pi. */

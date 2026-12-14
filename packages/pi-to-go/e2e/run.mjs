@@ -9,10 +9,11 @@
  * driver owns the whole show, so every child, every hub and the scratch tree it
  * creates are torn down on every exit path, including a thrown assertion.
  *
- * Scratch : everything under `pi-extension-development/.pi-to-go-e2e/`
- * (gitignored), created by this script and emptied by it. The five `PI_TO_GO_*`
- * overrides go to the api-hub and to every pi child, so nothing touches
- * the extension's `runtime/` and nothing touches a live hub. The scratch port is asserted free
+ * Scratch : everything under `packages/pi-to-go/runtime/e2e/`
+ * (gitignored), created by this script and emptied by it. A scratch agent
+ * directory carries the `pi-to-go` settings namespace, and a scratch `HOME` puts
+ * `~/.pi-to-go` inside that tree, so nothing touches a live hub or the user's
+ * state. The scratch port is asserted free
  * before anything binds it. Children run with `--mode rpc`, `--session-dir` and
  * `--agent-dir` inside the scratch tree, a scratch `models.json` built from the
  * env-supplied provider base URL and model id (an address, never a hostname —
@@ -62,7 +63,7 @@ import { createContext, runInContext } from "node:vm";
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** `extensions/pi-to-go`: the extension this run bridges. */
 const EXT_DIR = join(HERE, "..");
-/** The extension's one runtime directory: scratch, run log and config. */
+/** The extension's one runtime directory: scratch, run log and settings. */
 const SCRATCH = join(EXT_DIR, "runtime", "e2e");
 
 /**
@@ -77,9 +78,9 @@ const FIXTURE = join(EXT_DIR, "test-fixtures", "ask-dialog.ts");
 
 /**
  * The durable run log, deliberately outside the scratch tree: `makeTree()` empties
- * `.pi-to-go-e2e/` at the start of every run, so a log written inside it is wiped by
- * the run that wrote it. `.e2e-latest.log` sits in `pi-extension-development`, where
- * the project's `*.log` rule gitignores it, and every line is appended synchronously,
+ * `runtime/e2e/` at the start of every run, so a log written inside it is wiped by
+ * the run that wrote it. `runtime/e2e-latest.log` is gitignored by the project's
+ * `*.log` rule, and every line is appended synchronously,
  * so a failed run — and a run killed by a signal — leaves a readable log on disk.
  */
 const LOG_PATH = join(EXT_DIR, "runtime", "e2e-latest.log");
@@ -412,18 +413,14 @@ const makeTree = () => {
   for (const dir of [
     "",
     "agent",
-    // One scratch state root per hub leg: the socket directory, its log directory,
-    // and the cwd the hub is spawned in. A spawn into a missing cwd is an ENOENT.
+    // One scratch working directory per hub leg: the cwd the hub is spawned in and
+    // the home directory its `~/.pi-to-go` socket and log derive from. A spawn into
+    // a missing cwd is an ENOENT.
     "run",
-    "run/logs",
     "origin",
-    "origin/logs",
     "occ",
-    "occ/logs",
     "final",
-    "final/logs",
     "proto",
-    "proto/logs",
     "sessions/a",
     "sessions/b",
     "sessions/c",
@@ -477,14 +474,11 @@ const lanAddress = () => {
 };
 
 /**
- * The config one leg's processes read. Written into each process's working
- * directory, because that is where the product resolves it — the driver has no
- * environment variable to set and no flag to pass.
+ * The machine settings one leg's processes read: the `pi-to-go` namespace in the
+ * scratch agent directory, which both the hub and every child pi inherit.
  */
-const legConfig = (base, host, over = {}) => ({
+const legConfig = (host, over = {}) => ({
   port: over.port ?? PORT,
-  socket: scratchPath(base, "api-hub.sock"),
-  log: scratchPath(base, "logs", "api-hub.log"),
   bind: host,
   // The address, not a hostname: nothing has to resolve for the driver to reach it.
   // `over.advertiseHost` is the only place a *name* enters the driver, and the origin
@@ -493,14 +487,21 @@ const legConfig = (base, host, over = {}) => ({
   advertise: over.advertiseHost ?? host,
 });
 
-/** Write that config into a working directory, the way a user would. */
-const writeLegConfig = (cwdDir, config) => {
-  const dir = scratchPath(cwdDir, ".pi", "extensions", "pi-to-go");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, "config.json"), `${JSON.stringify(config, null, 2)}\n`, {
-    mode: 0o600,
-  });
+/** Write the namespace into the scratch agent directory's settings file. */
+const writeSettings = (config) => {
+  writeFileSync(
+    scratchPath("agent", "settings.json"),
+    `${JSON.stringify({ "pi-to-go": config }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
 };
+
+/** The environment a leg's processes share: scratch agent dir and scratch home. */
+const legEnv = (base) => ({
+  ...process.env,
+  HOME: scratchPath(base),
+  PI_CODING_AGENT_DIR: scratchPath("agent"),
+});
 
 const hubUrl = (host) => `http://${host}:${String(PORT)}`;
 
@@ -508,10 +509,10 @@ const hubUrl = (host) => `http://${host}:${String(PORT)}`;
 
 /** Spawn the hub detached, exactly as a bridge spawns it. */
 const startHub = (base, host, over = {}) => {
-  writeLegConfig(base, legConfig(base, host, over));
+  writeSettings(legConfig(host, over));
   const proc = spawn(process.execPath, [HUB_ENTRY], {
     cwd: scratchPath(base),
-    env: process.env,
+    env: legEnv(base),
     detached: true,
     stdio: "ignore",
   });
@@ -526,7 +527,7 @@ const startHub = (base, host, over = {}) => {
 
 const readLog = (base) => {
   try {
-    return readFileSync(scratchPath(base, "logs", "api-hub.log"), "utf8");
+    return readFileSync(scratchPath(base, ".pi-to-go", "hub.log"), "utf8");
   } catch {
     return "";
   }
@@ -886,7 +887,7 @@ const pageAutoSelectFacts = async (served) => {
  */
 const registerScratchHarness = (base, harness, protocol = PROTOCOL_TAG) =>
   new Promise((resolve, reject) => {
-    const socket = createConnection(scratchPath(base, "api-hub.sock"));
+    const socket = createConnection(scratchPath(base, ".pi-to-go", "hub.sock"));
     socket.once("error", (error) => {
       socket.destroy();
       reject(error);
@@ -1062,12 +1063,12 @@ const startChild = (name, host, base, extraExtensions) => {
     ...extensions.flatMap((path) => ["-e", path]),
     "--approve",
   ];
-  // The child resolves the config from its own working directory: the same file the
-  // hub it spawns will read, because a spawned hub inherits this cwd.
-  writeLegConfig(`h-${name}`, legConfig(base, host));
+  // The child and the hub it spawns read the same scratch settings and resolve the
+  // same `~/.pi-to-go` socket: the leg's scratch home directory.
+  writeSettings(legConfig(host));
   const proc = spawn("pi", args, {
     cwd: scratchPath(`h-${name}`),
-    env: process.env,
+    env: legEnv(base),
     stdio: ["pipe", "pipe", "pipe"],
   });
   const child = {

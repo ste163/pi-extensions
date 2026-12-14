@@ -690,13 +690,13 @@ export const SOCKET_ALREADY_LIVE = "bridge socket already live";
 /**
  * Start the api-hub: config, the `0700` directory, the TCP bind, the connect
  * probe, the stale unlink, the socket bind, the explicit `0600` chmod, then the
- * registry, the router and the single keepalive ticker . A taken port and a
- * missing LAN address both exit nonzero with the reason in the log.
+ * registry, the router and the single keepalive ticker. A taken port and an
+ * unreadable settings file both exit nonzero with the reason in the log.
  */
 export async function start(deps: HubDeps): Promise<StartOutcome> {
   let config: PiToGoConfig;
   try {
-    config = loadConfig(deps.cwd(), deps.readConfigText);
+    config = loadConfig(deps.readSettingsText, deps.agentDir, deps.homeDir);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     deps.writeError(`api-hub failed — ${message}`);
@@ -704,7 +704,6 @@ export async function start(deps: HubDeps): Promise<StartOutcome> {
     return { ok: false, reason: message };
   }
   const stateDir = dirname(config.socketPath);
-  const logDir = dirname(config.logPath);
   const logLine = async (line: string): Promise<void> => {
     // A hub that cannot write its own log has nothing left to say with it: every
     // log write is best effort, including the one that records a refusal.
@@ -721,7 +720,6 @@ export async function start(deps: HubDeps): Promise<StartOutcome> {
   // The `0700` directory comes first: it is where the socket and the log live,
   // and the log is where every refusal is recorded.
   await deps.mkdir(stateDir, HUB_DIR_MODE);
-  await deps.mkdir(logDir, HUB_DIR_MODE);
 
   const bindAddress = config.bindHost;
 

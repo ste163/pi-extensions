@@ -9,12 +9,12 @@
  * drives these seams touches disk, the network, a temp directory or the clock.
  *
  * Every default is a closure, so nothing happens until a seam is called. The one
- * member `defaultDeps()` fills eagerly is `host`: the six host facts, read once
+ * member `defaultDeps()` fills eagerly is `host`: the four host facts, read once
  * at construction. Reading them touches no file, no socket and no process —
- * `process.cwd`, `process.execPath` and the child-process handle are facts the OS answers
- * from memory, and `process.execPath`, the node major and the pid come off the
- * process record. `index.ts` reads none of them itself: a wiring test supplies
- * every host fact, so a spec run cannot bind a real machine's addresses.
+ * `PI_CODING_AGENT_DIR`, the home directory, `process.execPath` and the pid are
+ * facts the OS answers from memory. `index.ts` reads none of them itself: a wiring
+ * test supplies every host fact, so a spec run cannot bind a real machine's
+ * addresses.
  */
 
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -24,6 +24,8 @@ import { spawn as childSpawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createConnection } from "node:net";
 import type { Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 /** Child-process handle the bridge holds while it waits for `register`. */
 export interface HubChild {
@@ -46,6 +48,13 @@ export type ProbeOutcome = { ok: true } | { ok: false; error: string };
 
 /** Probe the api-hub unix socket once; the decision to spawn depends on it, so a probe that lies spawns a second hub onto a taken socket. */
 export type ProbeSocket = (socketPath: string) => Promise<ProbeOutcome>;
+
+/**
+ * True when something accepts a TCP connection on the hub's bind address and port.
+ * A dead socket with a live port cannot be fixed by spawning: the new hub loses the
+ * bind and writes a refusal line, so the launcher reports it and stops.
+ */
+export type ProbeTcp = (host: string, port: number) => Promise<boolean>;
 
 /** JSONL connection to the api-hub, one per harness. */
 export interface BridgeSocket {
@@ -108,18 +117,19 @@ export type MakeDir = (path: string, mode: number) => Promise<void>;
 /** Read a whole UTF-8 file — the api-hub log window of a failed spawn, so the bridge can report why a hub died. */
 export type ReadTextFile = (path: string) => Promise<string>;
 
-/** Environment reader; the `PI_TO_GO_*` overrides come through it, so a spec runs with an env it names. */
-
 /**
  * The host facts the bridge needs, injected.
  *
  * `execPath` and `nodeMajor` feed the api-hub interpreter selection and `pid` rides
- * the `register` line. A spec passes its own record, so `index.spec.ts` needs no
- * process facts — and a spec run never reports the machine it ran on.
+ * the `register` line. `agentDir` and `homeDir` resolve the settings file and the
+ * `~/.pi-to-go` state paths. A spec passes its own record, so `index.spec.ts`
+ * needs no process facts — and a spec run never reports the machine it ran on.
  */
 export interface HostFacts {
-  /** Working directory the config file is resolved against. */
-  readonly cwd: string;
+  /** pi's agent directory: `PI_CODING_AGENT_DIR` or `~/.pi/agent`. */
+  readonly agentDir: string;
+  /** Home directory the `~/.pi-to-go` state paths hang off. */
+  readonly homeDir: string;
   readonly execPath: string;
   readonly nodeMajor: number;
   readonly pid: number;
@@ -129,6 +139,7 @@ export interface HostFacts {
 export interface PiToGoDeps {
   spawn: SpawnHub;
   probeSocket: ProbeSocket;
+  probeTcp: ProbeTcp;
   connectSocket: ConnectSocket;
   now: Clock;
   setTimer: SetTimer;
@@ -136,8 +147,8 @@ export interface PiToGoDeps {
   lookup: LookupHost;
   mkdir: MakeDir;
   readFile: ReadTextFile;
-  /** Synchronous config read: resolution happens before anything binds. */
-  readConfigText: (path: string) => string;
+  /** Synchronous settings read: resolution happens before anything binds. */
+  readSettingsText: (path: string) => string;
   /** Host facts, filled once by `defaultDeps()` and injected by every spec. */
   host: HostFacts;
 }
@@ -195,6 +206,30 @@ function wrapSocket(socket: Socket): BridgeSocket {
 }
 
 /** Settle a socket attempt exactly once, then tear it down. */
+function probeTcp(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host, port });
+    let settled = false;
+    const settle = (taken: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(taken);
+    };
+    socket.setTimeout(PROBE_TIMEOUT_MS, () => {
+      settle(false);
+    });
+    socket.once("connect", () => {
+      settle(true);
+    });
+    socket.once("error", () => {
+      settle(false);
+    });
+  });
+}
+
+/** Settle a socket attempt exactly once, then tear it down. */
 function probeSocket(socketPath: string): Promise<ProbeOutcome> {
   return new Promise((resolve) => {
     const socket = createConnection({ path: socketPath });
@@ -232,12 +267,14 @@ function nodeMajor(): number {
 /**
  * The default seams, bound to the node built-ins. Every seam is a closure over a
  * built-in, called only when used; `host` is the one member filled at
- * construction, from the six host facts.
+ * construction, from the five host facts.
  */
 export function defaultDeps(): PiToGoDeps {
+  const agentDir = process.env["PI_CODING_AGENT_DIR"] ?? join(homedir(), ".pi", "agent");
   return {
     spawn: (command, args, options) => wrapChild(childSpawn(command, [...args], options)),
     probeSocket,
+    probeTcp,
     connectSocket: (socketPath) => wrapSocket(createConnection({ path: socketPath })),
     now: () => Date.now(),
     setTimer: (ms, callback) => {
@@ -254,9 +291,10 @@ export function defaultDeps(): PiToGoDeps {
       await fsMkdir(path, { recursive: true, mode });
     },
     readFile: (path) => fsReadFile(path, { encoding: "utf8" }),
-    readConfigText: (path) => readFileSync(path, "utf8"),
+    readSettingsText: (path) => readFileSync(path, "utf8"),
     host: {
-      cwd: process.cwd(),
+      agentDir,
+      homeDir: homedir(),
       execPath: process.execPath,
       nodeMajor: nodeMajor(),
       pid: process.pid,

@@ -1,16 +1,15 @@
 /**
- * Config resolution: one required file per working directory, no environment
- * variables, no built-in port, socket, log, bind address or advertised name.
+ * Config resolution: the required `pi-to-go` namespace in pi's settings, the
+ * derived `~/.pi-to-go` state paths, and no defaults for port, bind or advertise.
  *
- * The file read is injected, so nothing here touches disk: a spec supplies the bytes
- * it wants and asserts the refusal or the resolved values.
+ * The settings read is injected, so nothing here touches disk: a spec supplies the
+ * bytes it wants and asserts the refusal or the resolved values.
  */
 
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
 import {
-  CONFIG_RELATIVE_PATH,
   ConfigError,
   ENVIRONMENT_KEYS,
   MIN_NODE_MAJOR,
@@ -21,7 +20,6 @@ import {
   TYPE_STRIP_FLAG_NODE_MAJOR,
   bridgeActive,
   buildHubArgv,
-  configPath,
   hubEntryPath,
   isLoopback,
   isNodeExecPath,
@@ -33,119 +31,145 @@ import {
   type RunMode,
 } from "./config.ts";
 
-const CWD = "/repo/app";
+const AGENT_DIR = "/home/sam/.pi/agent";
+const HOME = "/home/sam";
+const SETTINGS_PATH = `${AGENT_DIR}/settings.json`;
 
-/** The five required values, spelled the way a config file spells them. */
-const FILE = {
-  port: 4599,
-  socket: "/repo/app/runtime/hub.sock",
-  log: "/repo/app/runtime/hub.log",
-  bind: "192.0.2.10",
-  advertise: "192.0.2.10",
+/** The three required values, spelled the way pi's settings spell them. */
+const SETTINGS = {
+  "pi-to-go": { port: 4599, bind: "192.0.2.10", advertise: "192.0.2.10" },
 };
 
-/** A reader that answers with the given text, for one path only. */
+/** A reader that answers with the given text, for the settings path only. */
 const reader =
   (text: string) =>
   (path: string): string => {
-    if (path !== configPath(CWD)) throw new Error(`ENOENT: no such file, open '${path}'`);
+    if (path !== SETTINGS_PATH) throw new Error(`ENOENT: no such file, open '${path}'`);
     return text;
   };
+
+/** Resolve one settings text against the fixed agent and home directories. */
+const load = (text: string): PiToGoConfig => loadConfig(reader(text), AGENT_DIR, HOME);
 
 test("STATUS_KEY is the footer slot name", () => {
   assert.equal(STATUS_KEY, "pi-to-go");
 });
 
-test("the config file lives under the working directory", () => {
-  assert.equal(CONFIG_RELATIVE_PATH, ".pi/extensions/pi-to-go/config.json");
-  assert.equal(configPath(CWD), "/repo/app/.pi/extensions/pi-to-go/config.json");
+test("the required keys are port, bind and advertise", () => {
+  assert.deepEqual([...ENVIRONMENT_KEYS], ["port", "bind", "advertise"]);
 });
 
-test("the required keys are port, socket, log, bind and advertise", () => {
-  assert.deepEqual([...ENVIRONMENT_KEYS], ["port", "socket", "log", "bind", "advertise"]);
-});
-
-test("a complete file resolves to exactly its five values plus the tuning constants", () => {
-  const config: PiToGoConfig = loadConfig(CWD, reader(JSON.stringify(FILE)));
+test("a complete namespace resolves to its three values, the state paths and tuning", () => {
+  const config: PiToGoConfig = load(JSON.stringify(SETTINGS));
   assert.equal(config.port, 4599);
-  assert.equal(config.socketPath, "/repo/app/runtime/hub.sock");
-  assert.equal(config.logPath, "/repo/app/runtime/hub.log");
   assert.equal(config.bindHost, "192.0.2.10");
   assert.equal(config.advertiseHost, "192.0.2.10");
+  assert.equal(config.socketPath, `${HOME}/.pi-to-go/hub.sock`);
+  assert.equal(config.logPath, `${HOME}/.pi-to-go/hub.log`);
   for (const [key, value] of Object.entries(TUNING)) {
     assert.equal(config[key as keyof PiToGoConfig], value, key);
   }
 });
 
-test("a missing file is a refusal naming the path and the keys", () => {
+test("a missing settings file is a refusal naming the path", () => {
   assert.throws(
     () =>
-      loadConfig(CWD, () => {
-        throw new Error("ENOENT: no such file or directory");
-      }),
+      loadConfig(
+        () => {
+          throw new Error("ENOENT: no such file or directory");
+        },
+        AGENT_DIR,
+        HOME,
+      ),
     (error: unknown) =>
-      error instanceof ConfigError &&
-      error.message.includes("/repo/app/.pi/extensions/pi-to-go/config.json") &&
-      error.message.includes("port, socket, log, bind, advertise"),
+      error instanceof ConfigError && error.message.includes(`no settings at ${SETTINGS_PATH}`),
   );
 });
 
-test("an empty file is a refusal, not an empty config", () => {
-  assert.throws(() => loadConfig(CWD, reader("")), /is not valid JSON/);
+test("an empty settings file is a refusal, not an empty config", () => {
+  assert.throws(() => load(""), /is not valid JSON/);
 });
 
-test("an unparsable file is a refusal naming the path", () => {
-  assert.throws(() => loadConfig(CWD, reader("{")), /is not valid JSON/);
+test("an unparsable settings file is a refusal naming the path", () => {
+  assert.throws(() => load("{"), /is not valid JSON/);
+  assert.throws(
+    () => load("{"),
+    (error: unknown) => error instanceof Error && error.message.includes(SETTINGS_PATH),
+  );
 });
 
-test("a non-object file is a refusal", () => {
-  assert.throws(() => loadConfig(CWD, reader("[]")), /is not a JSON object/);
+test("a non-object settings file is a refusal", () => {
+  assert.throws(() => load("[]"), /is not a JSON object/);
 });
 
-test("every missing key is named", () => {
+test("a missing namespace is a refusal naming the namespace", () => {
+  assert.throws(() => load("{}"), /has no "pi-to-go" object/);
+});
+
+test("a namespace that is not an object is a refusal", () => {
+  assert.throws(() => load('{"pi-to-go":[]}'), /has no "pi-to-go" object/);
+});
+
+test("every missing key is named with its namespace", () => {
+  const namespace = SETTINGS["pi-to-go"];
   for (const key of ENVIRONMENT_KEYS) {
-    const partial: Record<string, unknown> = { ...FILE };
+    const partial: Record<string, unknown> = { ...namespace };
     delete partial[key];
     assert.throws(
-      () => loadConfig(CWD, reader(JSON.stringify(partial))),
-      new RegExp(`missing "${key}"`),
+      () => load(JSON.stringify({ "pi-to-go": partial })),
+      (error: unknown) =>
+        error instanceof Error && error.message.includes(`is missing "pi-to-go.${key}"`),
       key,
     );
   }
 });
 
 test("an unknown key is refused, so a typo cannot be silently ignored", () => {
-  const extra = { ...FILE, prot: 4599 };
-  assert.throws(() => loadConfig(CWD, reader(JSON.stringify(extra))), /unknown key "prot"/);
+  const extra = { ...SETTINGS, "pi-to-go": { ...SETTINGS["pi-to-go"], prot: 4599 } };
+  assert.throws(() => load(JSON.stringify(extra)), /unknown key "pi-to-go\.prot"/);
 });
 
 test("port must be an integer in range", () => {
   for (const port of [0, -1, 65536, 1.5, "4599", null]) {
-    assert.throws(() => loadConfig(CWD, reader(JSON.stringify({ ...FILE, port }))), /port /);
+    const settings = { ...SETTINGS, "pi-to-go": { ...SETTINGS["pi-to-go"], port } };
+    assert.throws(() => load(JSON.stringify(settings)), /port /);
   }
 });
 
-test("the four text values must be non-empty strings", () => {
+test("bind and advertise must be non-empty strings", () => {
   const pairs: [string, unknown][] = [
-    ["socket", ""],
-    ["log", "   "],
+    ["bind", ""],
     ["bind", 7],
+    ["advertise", "   "],
     ["advertise", null],
   ];
   for (const [key, value] of pairs) {
+    const settings = { ...SETTINGS, "pi-to-go": { ...SETTINGS["pi-to-go"], [key]: value } };
     assert.throws(
-      () => loadConfig(CWD, reader(JSON.stringify({ ...FILE, [key]: value }))),
-      new RegExp(`${key} `),
+      () => load(JSON.stringify(settings)),
+      (error: unknown) => error instanceof Error && error.message.includes(`has ${key} `),
       key,
     );
   }
 });
 
-test("nothing is derived: no interface scan, no hostname rule, no home directory", () => {
-  const config = loadConfig(CWD, reader(JSON.stringify({ ...FILE, bind: "203.0.113.9" })));
+test("bind and advertise are taken verbatim: no interface scan and no hostname rule", () => {
+  const settings = {
+    ...SETTINGS,
+    "pi-to-go": { ...SETTINGS["pi-to-go"], bind: "203.0.113.9", advertise: "Box-1.Example" },
+  };
+  const config = load(JSON.stringify(settings));
   assert.equal(config.bindHost, "203.0.113.9");
-  const other = loadConfig(CWD, reader(JSON.stringify({ ...FILE, advertise: "Box-1.Example" })));
-  assert.equal(other.advertiseHost, "Box-1.Example");
+  assert.equal(config.advertiseHost, "Box-1.Example");
+});
+
+test("socket and log follow the home directory, never the agent directory", () => {
+  const text = JSON.stringify(SETTINGS);
+  const other = loadConfig(() => text, "/elsewhere/agent", HOME);
+  const config = load(text);
+  assert.equal(other.socketPath, config.socketPath);
+  assert.equal(other.logPath, config.logPath);
+  assert.equal(config.socketPath, `${HOME}/.pi-to-go/hub.sock`);
 });
 
 test("isLoopback accepts 127.0.0.1 and ::1 only", () => {

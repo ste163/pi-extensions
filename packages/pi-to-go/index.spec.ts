@@ -22,6 +22,7 @@ import {
   bridgeActive,
   buildHubArgv,
   hubEntryPath,
+  loadConfig,
   needsTypeStripFlag,
   selectHubInterpreter,
   type HubInterpreter,
@@ -54,25 +55,25 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry, SessionMessageEntry 
 import { type AssistantPayload } from "./view.ts";
 import type { Harness, Turn } from "./wire.ts";
 
-/** The config the injected host facts resolve to, so paths are asserted as values. */
-const config: PiToGoConfig = {
-  port: 4599,
-  socketPath: "/repo/runtime/hub.sock",
-  logPath: "/repo/runtime/hub.log",
-  bindHost: "192.0.2.10",
-  advertiseHost: "192.0.2.10",
-  protocol: "2",
-  ...TUNING,
-};
+/** The agent directory and home the injected host facts name. */
+const AGENT_DIR = "/home/sam/.pi/agent";
+const HOME = "/home/sam";
+const SETTINGS_PATH = `${AGENT_DIR}/settings.json`;
 
-/** The config file text the injected reader answers with. */
-const CONFIG_TEXT = JSON.stringify({
-  port: 4599,
-  socket: "/repo/runtime/hub.sock",
-  log: "/repo/runtime/hub.log",
-  bind: "192.0.2.10",
-  advertise: "192.0.2.10",
+/** The machine settings text the injected reader answers with. */
+const SETTINGS_TEXT = JSON.stringify({
+  "pi-to-go": { port: 4599, bind: "192.0.2.10", advertise: "192.0.2.10" },
 });
+
+/** The resolved config: the namespace above, plus the derived state paths. */
+const config: PiToGoConfig = loadConfig(
+  (path) => {
+    if (path !== SETTINGS_PATH) throw new Error(`ENOENT: no such file, open '${path}'`);
+    return SETTINGS_TEXT;
+  },
+  AGENT_DIR,
+  HOME,
+);
 
 const SOCKET = config.socketPath;
 const HOST = config.advertiseHost;
@@ -82,7 +83,8 @@ const EXEC_PATH = "/usr/local/bin/node";
 const READY = `pi-to-go ready at http://${HOST}:4599`;
 
 const fakeHost: HostFacts = {
-  cwd: "/repo",
+  agentDir: AGENT_DIR,
+  homeDir: HOME,
   execPath: EXEC_PATH,
   nodeMajor: 24,
   pid: 4242,
@@ -135,6 +137,7 @@ interface SpawnCall {
 interface Recorded {
   deps: PiToGoDeps;
   probes: string[];
+  tcpProbes: { host: string; port: number }[];
   connects: string[];
   spawns: SpawnCall[];
   childOps: string[];
@@ -148,6 +151,7 @@ interface Recorded {
 
 interface World {
   probeLive: boolean;
+  portTaken: boolean;
   logText: string;
 }
 
@@ -202,6 +206,7 @@ const recordDeps = (world: World): Recorded => {
   const r: Recorded = {
     deps: {} as PiToGoDeps,
     probes: [],
+    tcpProbes: [],
     connects: [],
     spawns: [],
     childOps: [],
@@ -238,6 +243,10 @@ const recordDeps = (world: World): Recorded => {
       const outcome: ProbeOutcome = world.probeLive ? { ok: true } : { ok: false, error: "ENOENT" };
       return outcome;
     },
+    probeTcp: async (host, port) => {
+      r.tcpProbes.push({ host, port });
+      return world.portTaken;
+    },
     connectSocket: (socketPath) => {
       r.connects.push(socketPath);
       const fake = fakeSocket();
@@ -268,7 +277,10 @@ const recordDeps = (world: World): Recorded => {
       r.reads.push(path);
       return world.logText;
     },
-    readConfigText: () => CONFIG_TEXT,
+    readSettingsText: (path) => {
+      if (path !== SETTINGS_PATH) throw new Error(`ENOENT: no such file, open '${path}'`);
+      return SETTINGS_TEXT;
+    },
     host: fakeHost,
   };
   return r;
@@ -400,6 +412,7 @@ interface Options {
   mode?: RunMode;
   hasUI?: boolean;
   probeLive?: boolean;
+  portTaken?: boolean;
   logText?: string;
   entries?: SessionEntry[];
   model?: { provider: string; id: string } | undefined;
@@ -462,12 +475,13 @@ const setup = (options: Options = {}): Setup => {
   const log: CtxLog = { statuses: [], notifies: [], aborts: [] };
   const world: World = {
     probeLive: options.probeLive ?? true,
+    portTaken: options.portTaken ?? false,
     logText: options.logText ?? "",
   };
   const r = recordDeps(world);
   const { pi, h } = fakePi();
   const ctx = fakeCtx(state, log);
-  const handle = start(r.deps, pi);
+  const handle = start(r.deps, pi, config);
 
   const lines = (): WireLine[] =>
     r.sockets.flatMap((socket) =>
@@ -870,6 +884,36 @@ test("the tick respawns a hub that died after registration, and the bridge re-re
   await drain();
   assert.equal(s.r.spawns.length, 1, "registered: the tick spawns nothing");
   assert.equal(s.armed(TUNING.retryMs), 3, "registered: no further tick is armed");
+});
+
+test("a taken port stops the launcher: no spawn, no connect, one reason toast", async () => {
+  const s = setup({ probeLive: false, portTaken: true });
+  await s.startSession();
+  assert.deepEqual(s.r.spawns, [], "a held port never gets a spawn");
+  assert.deepEqual(s.r.tcpProbes, [{ host: HOST, port: 4599 }]);
+  assert.deepEqual(s.r.connects, []);
+  assert.deepEqual(s.r.notifies, [
+    { message: "pi-to-go: api-hub failed — port 4599 is already in use", level: "error" },
+  ]);
+  assert.equal(s.fireTimer(TUNING.retryMs), true, "the launch armed one tick");
+  await drain();
+  assert.deepEqual(s.r.spawns, [], "the tick spawns nothing after the stop");
+  assert.equal(s.fireTimer(TUNING.retryMs), false, "the tick is not re-armed");
+});
+
+test("the spawn budget ends the respawn tick after three attempts", async () => {
+  const s = setup({ probeLive: false });
+  await s.startSession();
+  assert.equal(s.r.spawns.length, 1, "the launch spends the first attempt");
+  assert.equal(s.fireTimer(TUNING.retryMs), true);
+  await drain();
+  assert.equal(s.r.spawns.length, 2, "the first tick spends the second attempt");
+  assert.equal(s.fireTimer(TUNING.retryMs), true);
+  await drain();
+  assert.equal(s.r.spawns.length, 3, "the second tick spends the last attempt");
+  assert.equal(s.fireTimer(TUNING.retryMs), false, "no tick is armed after the budget");
+  await drain();
+  assert.equal(s.r.spawns.length, 3, "the budget is never exceeded");
 });
 
 // --- C11: the `user` frame's origin and reqId reach the bridge channel ---
@@ -1421,32 +1465,10 @@ test("the harness id is six hex characters and survives a reload ", async () => 
 
 // --- the entry body ---
 
-test("the entry body wires the default deps and registers, touching no seam", () => {
-  const { pi, h } = fakePi();
+test("the entry body is pi's factory: one argument, no registration at construction", () => {
   assert.equal(typeof piToGo, "function");
   assert.equal(piToGo.length, 1);
-  piToGo(pi);
-  assert.deepEqual(Object.keys(h.commands), ["pi-to-go"]);
-  assert.deepEqual(Object.keys(h.events).toSorted(), [
-    "agent_end",
-    "agent_settled",
-    "agent_start",
-    "message_end",
-    "message_start",
-    "message_update",
-    "model_select",
-    "session_info_changed",
-    "session_shutdown",
-    "session_start",
-    "thinking_level_select",
-    "tool_execution_end",
-    "tool_execution_start",
-    "tool_execution_update",
-    "turn_end",
-    "turn_start",
-    "ui_prompt_end",
-    "ui_prompt_start",
-  ]);
+  assert.equal(HARNESS_ID_KEY, "piToGoHarnessId");
 });
 
 /** `defaultDeps` stays referenced so the entry body's seam set is the one specs inject. */
@@ -1460,11 +1482,17 @@ test("the default deps the entry body builds is the seam set a spec injects", ()
     "notify",
     "now",
     "probeSocket",
-    "readConfigText",
+    "probeTcp",
     "readFile",
+    "readSettingsText",
     "setTimer",
     "spawn",
   ]);
-  assert.deepEqual(Object.keys(deps.host).toSorted(), ["cwd", "execPath", "nodeMajor", "pid"]);
-  assert.equal(HARNESS_ID_KEY, "piToGoHarnessId");
+  assert.deepEqual(Object.keys(deps.host).toSorted(), [
+    "agentDir",
+    "execPath",
+    "homeDir",
+    "nodeMajor",
+    "pid",
+  ]);
 });

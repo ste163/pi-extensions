@@ -1,8 +1,10 @@
 /**
  * The pi-to-go bridge wiring —.
  *
- * The plan's shape : a one-line body calling the exported `start(deps, pi)`, so
- * no logic lives in the entry file and every behaviour is reachable from a spec.
+ * The plan's shape : a one-line body calling the exported `start(deps, pi, config)`,
+ * so no logic lives in the entry file and every behaviour is reachable from a spec.
+ * The factory loads the machine settings before `start` runs; a missing or invalid
+ * `pi-to-go` namespace throws there, the only loud failure pi reports at load.
  * `start` owns the wiring only: protocol translation lives in `events.ts`, the
  * channel in `bridge.ts`, the launcher in `spawn.ts`, the harness in `state.ts` and
  * history in `view.ts`, and every boundary arrives through a `deps.ts` seam, so
@@ -266,27 +268,11 @@ interface RenderedAddresses {
  * Wire one bridge into one pi process.
  *
  * Construction touches nothing: the first socket, spawn, timer, toast and status
- * write all happen inside pi's own event callbacks, through the seams.
+ * write all happen inside pi's own event callbacks, through the seams. The
+ * resolved `config` arrives from the factory, which loads the machine settings
+ * before this function runs.
  */
-export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
-  // The config file is required. A refusal is reported once and leaves every handler
-  // gated out: a bridge that invented a port would fight the next process that did the
-  // same, and there is no environment fallback to fall back to.
-  let config: PiToGoConfig | undefined;
-  let configError: string | null = null;
-  const ensureConfig = (): PiToGoConfig | undefined => {
-    if (config !== undefined) return config;
-    if (configError !== null) return undefined;
-    try {
-      config = loadConfig(deps.host.cwd, deps.readConfigText);
-      return config;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      configError = message;
-      deskNotify(`pi-to-go inactive — ${message}`, "error");
-      return undefined;
-    }
-  };
+export function start(deps: PiToGoDeps, pi: ExtensionAPI, config: PiToGoConfig): PiToGoHandle {
   const id = harnessId();
 
   let ctxRef: ExtensionContext | null = null;
@@ -347,9 +333,7 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
   /** The addresses to render: the hub's `welcome` beats every local guess. */
   const addresses = (): RenderedAddresses => {
     const welcome = bridge?.addresses;
-    const resolved = ensureConfig();
-    if (resolved === undefined) return { bind: "no config", advertised: "no config" };
-    const port = String(resolved.port);
+    const port = String(config.port);
     if (welcome !== null && welcome !== undefined) {
       // `welcome` carries the bare host the hub bound; renders both as `host:port`.
       return {
@@ -359,8 +343,8 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
     }
     // No welcome yet: the local config guess, which the welcome replaces when it lands.
     return {
-      bind: `${resolved.bindHost}:${port}`,
-      advertised: `${resolved.advertiseHost}:${port}`,
+      bind: `${config.bindHost}:${port}`,
+      advertised: `${config.advertiseHost}:${port}`,
     };
   };
 
@@ -445,8 +429,11 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
       if (bridge?.registered ?? false) return;
       void hub.retryTick().then(() => {
         if (closed) return;
-        // Still unregistered after the probe and the spawn: keep ticking.
+        // Still unregistered after the probe and the spawn: keep ticking only
+        // while the launcher has budget left. An exhausted launcher stops here;
+        // the bridge's own re-dial still finds a hub that appears later.
         if (bridge?.registered ?? false) return;
+        if (!hub.canSpawn) return;
         scheduleRespawnTick();
       });
     });
@@ -460,9 +447,11 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
       args: hubSpawnArgs(interpreter, hubEntryPath()),
       socketPath: settings.socketPath,
       logPath: settings.logPath,
+      bindHost: settings.bindHost,
       advertiseName: settings.advertiseHost,
       port: settings.port,
       spawnWaitMs: settings.spawnWaitMs,
+      maxSpawnAttempts: settings.maxSpawnAttempts,
       retryMs: TUNING.retryMs,
       backoffStartMs: settings.backoffStartMs,
       backoffMaxMs: settings.backoffMaxMs,
@@ -471,10 +460,8 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
 
   /** The first `session_start` the gate admits: launch, arm, check the name, tick. */
   const launch = async (): Promise<void> => {
-    const resolved = ensureConfig();
-    if (resolved === undefined) return;
     bridge = createBridge(deps, {
-      config: resolved,
+      config,
       id,
       pid: deps.host.pid,
       harness: readHarness(),
@@ -493,7 +480,7 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
       connect: () => bridge?.connect(),
       isRegistered: () => bridge?.registered ?? false,
     };
-    const hub = createLauncher(launcherDeps, launcherOptions(resolved), hooks);
+    const hub = createLauncher(launcherDeps, launcherOptions(config), hooks);
     launcher = hub;
     try {
       await hub.start();
@@ -554,8 +541,7 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
   /** Every handler records the ctx it was handed, then obeys the mode gate. */
   const gate = (ctx: ExtensionContext): boolean => {
     ctxRef = ctx;
-    if (!bridgeActive(ctx.mode)) return false;
-    return ensureConfig() !== undefined;
+    return bridgeActive(ctx.mode);
   };
 
   // The command registers unconditionally: `ctx.mode` does not exist at load time,
@@ -728,5 +714,7 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI): PiToGoHandle {
 }
 
 export default function piToGo(pi: ExtensionAPI): void {
-  start(defaultDeps(), pi);
+  const deps = defaultDeps();
+  const config = loadConfig(deps.readSettingsText, deps.host.agentDir, deps.host.homeDir);
+  start(deps, pi, config);
 }

@@ -68,9 +68,13 @@ export interface LauncherOptions {
   readonly args: readonly string[];
   readonly socketPath: string;
   readonly logPath: string;
+  /** Interface address the TCP port gate probes. */
+  readonly bindHost: string;
   /** The advertised name the ready toast prints and the lookup checks. */
   readonly advertiseName: string;
   readonly port: number;
+  /** How many spawned hubs this launcher may try before it stops. */
+  readonly maxSpawnAttempts: number;
   /** How long the child handle is held before `unref`. */
   readonly spawnWaitMs: number;
   /** The tick a bridge that notices a dead hub respawns on. */
@@ -111,6 +115,8 @@ export interface HubLauncher {
   readonly spawned: boolean;
   /** How many times this launcher has spawned the hub. */
   readonly attempts: number;
+  /** True while another spawn is allowed: not stopped, not closed, budget left. */
+  readonly canSpawn: boolean;
   /** Current backoff delay, so the progression and its reset are observable. */
   readonly backoffMs: number;
   /** True once the ready toast has fired for this pi start. */
@@ -135,6 +141,7 @@ export function createLauncher(deps: PiToGoDeps, options: LauncherOptions, hooks
   let spawnError: string | null = null;
   let logBaseline = 0;
   let closed = false;
+  let stopped = false;
   let waitTimer: { cancel(): void } | null = null;
   let backoffTimer: { cancel(): void } | null = null;
   let retryTimer: { cancel(): void } | null = null;
@@ -251,16 +258,37 @@ export function createLauncher(deps: PiToGoDeps, options: LauncherOptions, hooks
     armBackoff();
   };
 
+  /** True when a taken port makes every later spawn pointless. */
+  const portTaken = async (): Promise<boolean> => {
+    try {
+      return await deps.probeTcp(options.bindHost, options.port);
+    } catch {
+      return false;
+    }
+  };
+
+  const portTakenReason = (): string => `port ${String(options.port)} is already in use`;
+
+  /** Give up on spawning; the bridge's own re-dial still finds a hub that appears. */
+  const stopSpawning = (): void => {
+    stopped = true;
+  };
+
   const launcher: HubLauncher = {
     async start(): Promise<void> {
       // Closed-guarded like every other entry: after `close()` the wiring must
       // not be able to probe, spawn or arm anything.
-      if (closed) return;
+      if (closed || stopped) return;
       const probe = await deps.probeSocket(options.socketPath);
       if (probe.ok) {
         recovered();
         hooks.connect();
         notifyReady();
+        return;
+      }
+      if (await portTaken()) {
+        reportReason(portTakenReason());
+        stopSpawning();
         return;
       }
       await spawnHub();
@@ -273,14 +301,24 @@ export function createLauncher(deps: PiToGoDeps, options: LauncherOptions, hooks
       notifyReady();
     },
     async retryTick(): Promise<void> {
-      if (closed) return;
+      if (closed || stopped) return;
+      if (attempts >= options.maxSpawnAttempts) {
+        stopSpawning();
+        return;
+      }
       const probe = await deps.probeSocket(options.socketPath);
       if (probe.ok) {
         recovered();
         hooks.connect();
         return;
       }
-      // Nothing is listening: respawn, then back off before checking again.
+      if (await portTaken()) {
+        reportReason(portTakenReason());
+        stopSpawning();
+        return;
+      }
+      // Nothing is listening and the port is free: respawn, then back off before
+      // checking again.
       await spawnHub();
       armBackoff();
     },
@@ -315,6 +353,9 @@ export function createLauncher(deps: PiToGoDeps, options: LauncherOptions, hooks
     },
     get attempts(): number {
       return attempts;
+    },
+    get canSpawn(): boolean {
+      return !closed && !stopped && attempts < options.maxSpawnAttempts;
     },
     get backoffMs(): number {
       return backoffMs;
