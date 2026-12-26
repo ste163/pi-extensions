@@ -65,13 +65,18 @@ import {
   bridgeActive,
   buildHubArgv,
   hubEntryPath,
-  loadConfig,
+  // loadConfig,
   TUNING,
   selectHubInterpreter,
   type HubInterpreter,
   type PiToGoConfig,
 } from "./config.ts";
-import { defaultDeps, type Notify, type PiToGoDeps, type TimerHandle } from "./deps.ts";
+import {
+  // defaultDeps,
+  type Notify,
+  type PiToGoDeps,
+  type TimerHandle,
+} from "./deps.ts";
 import { createTranslator, type EventTranslator } from "./events.ts";
 import {
   chatHandleFromApi,
@@ -713,8 +718,9 @@ export function start(deps: PiToGoDeps, pi: ExtensionAPI, config: PiToGoConfig):
   };
 }
 
-export default function piToGo(pi: ExtensionAPI): void {
-  const deps = defaultDeps();
-  const config = loadConfig(deps.readSettingsText, deps.host.agentDir, deps.host.homeDir);
-  start(deps, pi, config);
+export default function piToGo(_pi: ExtensionAPI): void {
+  // Disabled until pi-to-go has mTLS security in place.
+  // const deps = defaultDeps();
+  // const config = loadConfig(deps.readSettingsText, deps.host.agentDir, deps.host.homeDir);
+  // start(deps, _pi, config);
 }

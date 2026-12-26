@@ -22,10 +22,11 @@ hub, and that the connection is encrypted.
   It is the only way in.
 - **CoreDNS on the Proxmox host** resolves the names under `home.arpa`.
 - **The hub keeps speaking plain HTTP**, reachable only from Caddy's address.
-- **No tokens.** Certificates are the authentication.
+- **No access tokens.** Certificates are the authentication. The enrollment
+  token only authorizes one certificate request.
 - **No revocation machinery.** A device that should lose access is re-enrolled
-  after its certificate is discarded, and a shared authority is acceptable
-  because devices are few.
+  after its certificate is discarded. Client certificates expire after 180 days.
+  A shared authority is acceptable because devices are few.
 - **No internet exposure.** No public domain, no public certificate, no tunnel
   service.
 
@@ -33,7 +34,8 @@ hub, and that the connection is encrypted.
 
 - Root authority: ten years. Renewing a device must never require rebuilding the
   authority.
-- Leaf certificates, server and client: three years.
+- Server certificate: three years.
+- Client certificates: 180 days, reissued through enrollment.
 
 ## Components
 
@@ -58,14 +60,17 @@ laptop browsers
 ## Enrollment
 
 1. On the laptop, run the enrollment command. It prints a QR code containing a
-   local address and a single-use token, then waits for one request.
-2. In the app, scan the code. The app generates a key inside the Android keystore,
-   builds a certificate request, and posts it with the token.
+   local HTTPS address and a high-entropy single-use token, then waits for one
+   request with a short timeout.
+2. In the app, scan the code. The app verifies the listener's certificate against
+   the authority certificate shipped in the app, generates a key inside the
+   Android keystore, builds a certificate request, and posts it over HTTPS with
+   the token.
 3. The command signs the request, returns the certificate, prints the result, and
    exits. The token is spent and the listener is gone.
 
-The private key never leaves the device. Only the request and the certificate
-cross the network, and both are public values.
+The private key never leaves the device. The request and certificate are public
+values; the enrollment token travels only inside the HTTPS connection.
 
 ## The Android application
 
@@ -73,10 +78,12 @@ The application exists for security only. It is not a product surface.
 
 - Screen one, when no valid certificate is present: enrollment.
 - Screen two, otherwise: a single WebView pointed at one URL.
-- It trusts only the private authority, for that one host, and refuses cleartext.
+- It trusts only the private authority, and refuses cleartext. The authority
+  certificate ships in the app, so enrollment and the hub use the same trust.
 - It presents the client certificate when Caddy asks for one.
 - Navigation is restricted to that host. No JavaScript bridge, no injected
-  scripts, no file access. Internet permission only.
+  scripts, no file access. Internet and camera permissions only, and no other
+  permissions.
 - Every interface change, every fix, every feature arrives from the extension
   through the page. The application is rebuilt only if the authority or the URL
   changes.
@@ -94,6 +101,8 @@ Every check is a negative test first.
 
 - A client with no certificate is refused during the handshake.
 - A client with a certificate from a different authority is refused.
+- An enrollment request with no token, a spent token, or over plain HTTP is
+  refused.
 - A request to the hub over plain HTTP, from any address other than Caddy, is
   refused.
 - The application with an expired certificate shows enrollment, not the page.
