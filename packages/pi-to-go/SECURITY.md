@@ -20,7 +20,10 @@ hub, and that the connection is encrypted.
   and never on an always-on machine.
 - **Caddy on the Proxmox host** terminates TLS and requires a client certificate.
   It is the only way in.
-- **CoreDNS on the Proxmox host** resolves the names under `home.arpa`.
+- **Numeric address, no DNS.** Clients dial the Proxmox host's numeric LAN
+  address. The server certificate carries an `iPAddress` subject alternative
+  name for that address. There is no local domain name, no CoreDNS, and no
+  client DNS configuration.
 - **The hub keeps speaking plain HTTP**, reachable only from Caddy's address.
 - **No access tokens.** Certificates are the authentication. The enrollment
   token only authorizes one certificate request.
@@ -46,9 +49,8 @@ laptop
   hub                          plain HTTP, Caddy's address only
 
 proxmox host
-  CoreDNS                      home.arpa records, one A record today
-  Caddy                        TLS termination, client certificate required,
-                               reverse proxy to the laptop's hub
+  Caddy                        TLS termination with IP SAN, client certificate
+                               required, reverse proxy to the laptop's hub
 
 phone
   Android app                  enrollment screen, then the page
@@ -60,8 +62,8 @@ laptop browsers
 ## Enrollment
 
 1. On the laptop, run the enrollment command. It prints a QR code containing a
-   local HTTPS address and a high-entropy single-use token, then waits for one
-   request with a short timeout.
+   local HTTPS numeric address and a high-entropy single-use token, then waits
+   for one request with a short timeout.
 2. In the app, scan the code. The app verifies the listener's certificate against
    the authority certificate shipped in the app, generates a key inside the
    Android keystore, builds a certificate request, and posts it over HTTPS with
@@ -80,10 +82,30 @@ The application exists for security only. It is not a product surface.
 - Screen two, otherwise: a single WebView pointed at one URL.
 - It trusts only the private authority, and refuses cleartext. The authority
   certificate ships in the app, so enrollment and the hub use the same trust.
-- It presents the client certificate when Caddy asks for one.
+- Android Network Security Configuration enforces that trust: the base
+  configuration permits no cleartext and lists only the bundled authority as a
+  trust anchor, with no system or user CAs. No domain rule uses a numeric
+  address; Android rejects IP literals in domain rules.
+- The server certificate carries an `iPAddress` subject alternative name for the
+  hub address. Android matches a numeric URL against that SAN and does not fall
+  back to the common name or a DNS SAN.
+- The WebView supplies the client certificate from `AndroidKeyStore` in
+  `onReceivedClientCertRequest`. The app checks that the requested issuers
+  include the private authority, loads the key and chain, and calls `proceed`;
+  with no valid certificate it calls `cancel`.
+- `onReceivedSslError` always cancels. The app never proceeds past a
+  certificate error.
+- WebView caches a client-certificate choice in memory per host and port. The
+  app clears that cache with `clearClientCertPreferences` on enrollment,
+  re-enrollment, certificate expiry, and certificate replacement.
 - Navigation is restricted to that host. No JavaScript bridge, no injected
   scripts, no file access. Internet and camera permissions only, and no other
   permissions.
+- Enrollment and the hub both use the same bundled authority certificate
+  through the app's network security configuration.
+- The app verifies on the target device that a hardware-backed Android
+  Keystore key can generate and sign a request and complete a WebView
+  client-certificate handshake.
 - Every interface change, every fix, every feature arrives from the extension
   through the page. The application is rebuilt only if the authority or the URL
   changes.
@@ -111,6 +133,10 @@ Every check is a negative test first.
 
 ## Rejected, with the reason
 
+- **A custom local domain name.** A name needs CoreDNS or another resolver plus
+  per-device or network-wide DNS changes, and Android has no per-domain resolver
+  setting. Those hurdles are not worth carrying for one service. Clients use the
+  Proxmox host's numeric address instead.
 - **A bearer token.** Weaker than a certificate, and it has to be pasted or
   stored somewhere.
 - **WireGuard between phone and laptop.** Would work, but needs a second
