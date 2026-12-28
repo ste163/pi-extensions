@@ -27,7 +27,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as os from "node:os";
-import { readDotEnv } from "./e2e/dotenv.mjs";
+import { readDotEnv } from "./e2e/dotenv.ts";
 
 import { test } from "node:test";
 

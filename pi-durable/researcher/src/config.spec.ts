@@ -13,16 +13,13 @@ import {
   type ConfigFs,
   type ResearcherConfig,
 } from "./config.ts";
+import type { ResolvedModel } from "./model-source.ts";
 
 const PATH = "/project/.env";
 
 /** A complete, valid key set. Values are deliberately not the defaults. */
 const VALUES: Record<string, string> = {
-  BASE_URL: "http://box.test:8080/v1",
-  PROVIDER_ID: "box",
-  MODEL_ID: "worker-1",
-  MODEL_CONTEXT_WINDOW: "65536",
-  MODEL_MAX_TOKENS: "4096",
+  MODEL: "box/worker-1",
   OLLAMA_BASE_URL: "http://ollama.test:11434",
   RESERVE_TOKENS: "13107",
   KEEP_RECENT_TOKENS: "5000",
@@ -50,26 +47,25 @@ const fakeFs = (files: Record<string, string>): ConfigFs => ({
 // Regressions: the pre-config reader accepted both of these silently.
 
 test("a non-numeric number key fails loudly instead of reaching the harness as NaN", () => {
-  // Regression: Number("lots") was NaN, which flowed into the model's
-  // contextWindow and every compaction calculation built on it.
-  const values = { ...VALUES, MODEL_CONTEXT_WINDOW: "lots" };
+  // Regression: Number("lots") was NaN, which flowed into compaction maths.
+  const values = { ...VALUES, RESERVE_TOKENS: "lots" };
   assert.throws(
     () => readConfig(values, PATH),
     (error: unknown) =>
       error instanceof ConfigError &&
-      error.key === "MODEL_CONTEXT_WINDOW" &&
+      error.key === "RESERVE_TOKENS" &&
       error.path === PATH &&
       /must be a positive integer, got lots/.test(error.message),
   );
 });
 
 test("an empty value fails loudly instead of being read as a real value", () => {
-  // Regression: `?? fallback` only catches undefined, so BASE_URL="" was
-  // accepted and the worker posted to an empty base url.
-  const values = { ...VALUES, BASE_URL: "" };
+  // Regression: `?? fallback` only catches undefined, so an empty base URL was
+  // accepted and the web search posted to nowhere.
+  const values = { ...VALUES, OLLAMA_BASE_URL: "" };
   assert.throws(
     () => readConfig(values, PATH),
-    (error: unknown) => error instanceof ConfigError && error.key === "BASE_URL",
+    (error: unknown) => error instanceof ConfigError && error.key === "OLLAMA_BASE_URL",
   );
 });
 
@@ -77,9 +73,9 @@ test("the config is a pure function of the file, not of the process environment"
   // Regression: module-level `process.env[...]` reads meant a stray shell
   // export silently reconfigured the worker and broke value assertions.
   const first = readConfig(VALUES, PATH);
-  const second = readConfig({ ...VALUES, MODEL_ID: "other-model" }, PATH);
-  assert.equal(first.modelId, "worker-1");
-  assert.equal(second.modelId, "other-model");
+  const second = readConfig({ ...VALUES, MODEL: "box/other-model" }, PATH);
+  assert.equal(first.model, "box/worker-1");
+  assert.equal(second.model, "box/other-model");
 });
 
 // ---------------------------------------------------------------------------
@@ -87,18 +83,23 @@ test("the config is a pure function of the file, not of the process environment"
 
 test("parseConfigFile reads KEY=VALUE lines and skips comments and blanks", () => {
   const values = parseConfigFile(
-    ["# a comment", "", "  BASE_URL=http://x/v1  ", "MAX_RESULTS=3", "   # indented comment"].join(
-      "\n",
-    ),
+    [
+      "# a comment",
+      "",
+      "  OLLAMA_BASE_URL=http://x/v1  ",
+      "MAX_RESULTS=3",
+      "   # indented comment",
+    ].join("\n"),
   );
-  assert.deepEqual(values, { BASE_URL: "http://x/v1", MAX_RESULTS: "3" });
+  assert.deepEqual(values, { OLLAMA_BASE_URL: "http://x/v1", MAX_RESULTS: "3" });
 });
 
 test("parseConfigFile throws on a line that is not KEY=VALUE", () => {
   assert.throws(
-    () => parseConfigFile("# ok\nBASE_URL"),
+    () => parseConfigFile("# ok\nOLLAMA_BASE_URL"),
     (error: unknown) =>
-      error instanceof ConfigError && /line 2 is not KEY=VALUE: BASE_URL/.test(error.message),
+      error instanceof ConfigError &&
+      /line 2 is not KEY=VALUE: OLLAMA_BASE_URL/.test(error.message),
   );
 });
 
@@ -139,11 +140,7 @@ test("CRLF line endings parse the same as LF", () => {
 test("readConfig maps every key to its field", () => {
   const config = readConfig(VALUES, PATH);
   assert.deepEqual(config, {
-    baseUrl: "http://box.test:8080/v1",
-    providerId: "box",
-    modelId: "worker-1",
-    modelContextWindow: 65536,
-    modelMaxTokens: 4096,
+    model: "box/worker-1",
     ollamaBaseUrl: "http://ollama.test:11434",
     reserveTokens: 13107,
     keepRecentTokens: 5000,
@@ -179,9 +176,9 @@ test("a blank required key is reported as missing, not as a value", () => {
 test("numbers must be positive integers", () => {
   for (const bad of ["0", "-1", "1.5", "NaN", "1e3x"]) {
     assert.throws(
-      () => readConfig({ ...VALUES, MODEL_MAX_TOKENS: bad }, PATH),
-      (error: unknown) => error instanceof ConfigError && error.key === "MODEL_MAX_TOKENS",
-      `MODEL_MAX_TOKENS=${bad} must be rejected`,
+      () => readConfig({ ...VALUES, RESERVE_TOKENS: bad }, PATH),
+      (error: unknown) => error instanceof ConfigError && error.key === "RESERVE_TOKENS",
+      `RESERVE_TOKENS=${bad} must be rejected`,
     );
   }
 });
@@ -203,7 +200,7 @@ test("an unknown key fails loudly instead of being ignored", () => {
 
 test("loadConfig parses and validates the file it reads", () => {
   const config = loadConfig(PATH, fakeFs({ [PATH]: configText() }));
-  assert.equal(config.modelId, "worker-1");
+  assert.equal(config.model, "box/worker-1");
   assert.equal(config.pumpMs, 2500);
 });
 
@@ -219,8 +216,8 @@ test("loadConfig names the file when the config is absent", () => {
 
 test("loadConfig propagates a validation error from file contents", () => {
   assert.throws(
-    () => loadConfig(PATH, fakeFs({ [PATH]: configText({ MODEL_ID: undefined }) })),
-    (error: unknown) => error instanceof ConfigError && error.key === "MODEL_ID",
+    () => loadConfig(PATH, fakeFs({ [PATH]: configText({ MODEL: undefined }) })),
+    (error: unknown) => error instanceof ConfigError && error.key === "MODEL",
   );
 });
 
@@ -231,10 +228,15 @@ test("CONFIG_KEYS has no duplicates and names the file it belongs in", () => {
 });
 
 test("workerModelRef builds the model the queue claims jobs on", () => {
-  assert.deepEqual(workerModelRef(readConfig(VALUES, PATH)), {
+  const model: ResolvedModel = {
     provider: "box",
     modelId: "worker-1",
-  });
+    baseUrl: "http://box.test:8080/v1",
+    contextWindow: 65536,
+    maxTokens: 4096,
+    reasoning: true,
+  };
+  assert.deepEqual(workerModelRef(model), { provider: "box", modelId: "worker-1" });
 });
 
 test("ConfigError keeps the key and path it was given, and no more", () => {

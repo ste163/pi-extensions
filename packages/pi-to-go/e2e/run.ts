@@ -42,8 +42,9 @@
  * tree `makeTree()` wipes — so a failed run always leaves a readable log.
  */
 
-import { spawn } from "node:child_process";
-import { readDotEnv, resolveValue } from "./dotenv.mjs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { resolveProvider, type ResolvedProvider } from "./agent-models.ts";
+import { readDotEnv } from "./dotenv.ts";
 import {
   appendFileSync,
   existsSync,
@@ -52,11 +53,287 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
+
+// --- Driver types ---
+
+/** A JSON frame the hub streams; which fields are present depends on `type`. */
+interface RpcFrame {
+  type: string;
+  at: number;
+  text: string;
+  origin: string;
+  reqId: string;
+  id: string;
+  stopped: string | null;
+  payload: { id: string; idle: boolean };
+  [key: string]: unknown;
+}
+
+interface ApiJsonObject {
+  protocol?: string;
+  harnesses?: HarnessInfo[];
+  turns?: TurnRow[];
+  ok?: boolean;
+  code?: string;
+  error?: string;
+  clients?: number;
+  bridges?: number;
+  [key: string]: unknown;
+}
+
+interface HarnessModel {
+  provider: string;
+  id: string;
+}
+
+interface HarnessInfo {
+  id: string;
+  cwd: string;
+  model: HarnessModel;
+  thinking?: string;
+  idle: boolean;
+  pending: boolean;
+  blocked: boolean;
+  [key: string]: unknown;
+}
+
+interface TurnRow {
+  id: string;
+  userText: string;
+  assistantText: string;
+  tools: unknown[];
+  at: number;
+  stopped?: string | null;
+  [key: string]: unknown;
+}
+
+interface HttpResult {
+  status: number;
+  text: string;
+  json: ApiJsonObject | null;
+  headers: Headers;
+}
+
+interface ExitRecord {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+interface HubProcess extends ChildProcess {
+  exits: ExitRecord[];
+}
+
+interface StartedEntry {
+  proc: ChildProcess;
+  label: string;
+}
+
+interface LegOverrides {
+  port?: number;
+  advertiseHost?: string;
+}
+
+interface LegConfig {
+  port: number;
+  bind: string;
+  advertise: string;
+}
+
+interface StubNode {
+  name: string;
+  className: string;
+  hidden: boolean;
+  value: string;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  children: StubNode[];
+  textContent: string;
+  appendChild(child: StubNode): StubNode;
+  removeChild(child: StubNode): StubNode;
+  addEventListener(type: string, listener: () => void): void;
+  readonly firstChild: StubNode | null;
+}
+
+interface LiveTurn {
+  userBlocks: unknown[];
+  stopped?: string | null;
+  reqId?: string;
+  open: boolean;
+  assistantText: string;
+  [key: string]: unknown;
+}
+
+interface PageState {
+  clients: number;
+  harness: unknown;
+  harnessId: string;
+  live: LiveTurn[];
+  [key: string]: unknown;
+}
+
+interface PageContext {
+  applyFrame(state: PageState, frame: unknown): PageState;
+  renderChat(): void;
+  renderFooter(harness: unknown): void;
+  renderRail(harnesses: unknown[]): void;
+  state: PageState;
+  [key: string]: unknown;
+}
+
+interface StubWorld {
+  context: PageContext;
+  byId: Map<string, StubNode>;
+  fetches: string[];
+  eventSources: string[];
+}
+
+interface StubWorldOptions {
+  harnesses?: unknown[];
+}
+
+interface ReducerFacts {
+  userRowsBeforeDelta: number;
+  asstRowsBeforeDelta: number;
+  userTextBeforeDelta: string;
+  chatUntouchedByApply: boolean;
+  baseChildren: number;
+  appliedCounts: number[];
+  userRows: number;
+  emptyUserRows: number;
+  asstRows: number;
+  toolRows: number;
+  toolText: string;
+  stopRows: number;
+  stopText: string;
+  turnCount: number;
+  blocks: number;
+  stopped: unknown;
+  reqId: string | undefined;
+  open: boolean;
+  assistantText: string;
+}
+
+interface StatusStripFacts {
+  text: string;
+  app: number;
+  idInStrip: number;
+  idInRail: number;
+  cwd: number;
+  model: number;
+  thinking: number;
+  working: number;
+  queued: number;
+  blocked: number;
+  url: number;
+  clients: number;
+  headerPresent: boolean;
+}
+
+interface AutoSelectFacts {
+  selected: string;
+  historyFor: string[];
+  streams: string[];
+  firstId: string;
+  secondId: string;
+}
+
+interface StreamFrame {
+  frame: RpcFrame;
+  at: number;
+}
+
+interface StreamClient {
+  id: string | null;
+  label: string;
+  status: number;
+  frames: StreamFrame[];
+  done: boolean;
+  controller: AbortController;
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  openedAt: number;
+  error?: string;
+}
+
+interface UiRequest {
+  id: string;
+  method: string;
+  message?: string;
+  notifyType?: string;
+  statusText?: string;
+  options?: string[];
+  [key: string]: unknown;
+}
+
+interface UiResponse {
+  type: string;
+  id: string;
+  [key: string]: unknown;
+}
+
+interface RpcResponse {
+  id: string;
+  success?: boolean;
+  data?: { disposition?: string; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+interface RpcEvent {
+  type: string;
+  at: number;
+  message: unknown;
+}
+
+type RpcChildProcess = ChildProcess & {
+  stdin: Writable;
+  stdout: Readable;
+  stderr: Readable;
+};
+
+interface RpcChild {
+  name: string;
+  proc: RpcChildProcess;
+  cwd: string;
+  seq: number;
+  lines: string[];
+  events: RpcEvent[];
+  uiRequests: UiRequest[];
+  answers: UiResponse[];
+  notifies: UiRequest[];
+  statuses: UiRequest[];
+  responses: RpcResponse[];
+  errors: string[];
+  pending: Map<string, (message: RpcResponse) => void>;
+  harnessId: string | null;
+}
+
+interface ProviderModels {
+  data?: { id?: string }[];
+}
+
+interface RpcMessage {
+  type: string;
+  method: string;
+  id: string;
+  message?: string;
+  notifyType?: string;
+  statusText?: string;
+  options?: string[];
+  success?: boolean;
+  data?: { disposition?: string; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+interface Report {
+  hubs: { proc: HubProcess; base: string; label: string }[];
+  children: RpcChild[];
+}
 
 // --- Layout ---
 
@@ -71,7 +348,7 @@ const SCRATCH = join(EXT_DIR, "runtime", "e2e");
  * its log base, every child with its label. `main` prints these when an
  * assertion throws, so a failed run reports its own frames and log lines.
  */
-const report = { hubs: [], children: [] };
+const report: Report = { hubs: [], children: [] };
 const HUB_ENTRY = join(EXT_DIR, "api-hub", "index.ts");
 const BRIDGE = join(EXT_DIR, "index.ts");
 const FIXTURE = join(EXT_DIR, "test-fixtures", "ask-dialog.ts");
@@ -86,7 +363,7 @@ const FIXTURE = join(EXT_DIR, "test-fixtures", "ask-dialog.ts");
 const LOG_PATH = join(EXT_DIR, "runtime", "e2e-latest.log");
 
 /** One log line, written synchronously. A log never decides the run's outcome. */
-const appendLog = (line) => {
+const appendLog = (line: string): void => {
   try {
     appendFileSync(LOG_PATH, `${line}\n`);
   } catch {
@@ -95,42 +372,46 @@ const appendLog = (line) => {
 };
 
 /** Run output: durable in `.e2e-latest.log`, and mirrored to stdout. */
-const log = (...args) => {
+const log = (...args: unknown[]): void => {
   const line = args.join(" ");
   appendLog(line);
   console.log(line);
 };
 
 /** Failure output: durable in `.e2e-latest.log`, and mirrored to stderr. */
-const err = (...args) => {
+const err = (...args: unknown[]): void => {
   const line = args.join(" ");
   appendLog(line);
   console.error(line);
 };
 
 /**
- * The provider is an input, never a constant. A base URL, a model id, and a label
- * for the provider block: the run refuses to start without the first two, so no
- * machine's address, provider name, or model is baked into this file, and a bench
- * with a different box runs the same script by setting two variables.
+ * The provider is resolved, never constant: pi's settings and models files name
+ * the default provider, model, and model facts, and PI_TO_GO_E2E_PROVIDER_*
+ * overrides from runtime/env or the process environment point a bench at another
+ * box. Nothing about a machine is baked into this file.
  */
-/** The provider values live beside the run, in the extension's runtime directory. */
+/** Optional overrides live beside the run, in the extension's runtime directory. */
 const ENV_FILE = join(EXT_DIR, "runtime", "env");
 const fileValues = readDotEnv(ENV_FILE);
 
-const requireProviderValue = (name) => {
-  const value = resolveValue(process.env, fileValues, name);
-  if (value !== undefined) return value;
-  console.error(
-    `pi-to-go e2e: ${name} is not set. Put it in ${ENV_FILE} (mode 600) or in the environment; the run binds nothing before it is present.`,
-  );
-  process.exit(1);
+const loadProvider = (): ResolvedProvider => {
+  try {
+    return resolveProvider({
+      processEnv: process.env,
+      fileValues,
+      readFile: (path) => readFileSync(path, "utf8"),
+    });
+  } catch (error) {
+    console.error(`pi-to-go e2e: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
 };
 
-const PROVIDER_BASE_URL = requireProviderValue("PI_TO_GO_E2E_PROVIDER_BASE_URL");
-const PROVIDER_MODEL = requireProviderValue("PI_TO_GO_E2E_PROVIDER_MODEL");
-const PROVIDER_LABEL =
-  resolveValue(process.env, fileValues, "PI_TO_GO_E2E_PROVIDER_LABEL") ?? "lan";
+const PROVIDER = loadProvider();
+const PROVIDER_BASE_URL = PROVIDER.baseUrl;
+const PROVIDER_MODEL = PROVIDER.model;
+const PROVIDER_LABEL = PROVIDER.label;
 const PROVIDER_MODELS_URL = `${PROVIDER_BASE_URL.replace(/\/+$/, "")}/models`;
 
 /** The fixture command the blocked leg fires, the name `ask-dialog.ts` registers. */
@@ -198,9 +479,9 @@ const GRACE_SLACK_MS = 6_000;
 // --- Process bookkeeping: the driver kills only what it started ---
 
 /** Every process this run started, with a label for the log line. */
-const started = [];
+const started: StartedEntry[] = [];
 
-const track = (proc, label) => {
+const track = <T extends ChildProcess>(proc: T, label: string): T => {
   started.push({ proc, label });
   return proc;
 };
@@ -216,12 +497,13 @@ const track = (proc, label) => {
  */
 const killStarted = () => {
   for (const { proc, label } of started.toReversed()) {
-    if (proc.exitCode !== null || proc.exitSignal !== null) continue;
+    if (proc.exitCode !== null || proc.signalCode !== null) continue;
     try {
       proc.kill("SIGKILL");
       log(`cleanup: killed ${label} pid ${String(proc.pid)}`);
     } catch (error) {
-      log(`cleanup: ${label} pid ${String(proc.pid)} already gone (${String(error.code)})`);
+      const code = (error as NodeJS.ErrnoException).code;
+      log(`cleanup: ${label} pid ${String(proc.pid)} already gone (${String(code)})`);
     }
   }
 };
@@ -229,12 +511,12 @@ const killStarted = () => {
 // --- Assertion machinery: loud, first failure ends the run ---
 
 let passed = 0;
-const assertionNames = [];
+const assertionNames: string[] = [];
 /** Wall clock from the start of the run, printed with every assertion. */
 let runStartedAt = Date.now();
-const elapsed = () => `${((Date.now() - runStartedAt) / 1_000).toFixed(1)}s`;
+const elapsed = (): string => `${((Date.now() - runStartedAt) / 1_000).toFixed(1)}s`;
 
-const ok = (name, detail) => {
+const ok = (name: string, detail?: string): void => {
   passed += 1;
   assertionNames.push(name);
   log(
@@ -243,7 +525,7 @@ const ok = (name, detail) => {
 };
 
 /** Fail loudly: name, detail, non-zero exit. Nothing is weakened. */
-const check = (name, condition, detail) => {
+const check = (name: string, condition: boolean, detail?: string): void => {
   if (condition) {
     ok(name, detail);
     return;
@@ -252,17 +534,24 @@ const check = (name, condition, detail) => {
   throw new Error(`assertion failed: ${name} — ${detail ?? ""}`);
 };
 
-const failLoudly = (message) => {
+const failLoudly = (message: string): never => {
   err(`FAIL ${message}`);
   throw new Error(message);
 };
 
+/** The errno code of a failed system call, or "unknown". */
+const errorCode = (error: unknown): string =>
+  error instanceof Error && "code" in error
+    ? // SAFETY: Node system errors carry a string `code`; the `in` guard proves one exists.
+      String((error as NodeJS.ErrnoException).code)
+    : "unknown";
+
 /** One short-lived helper command, captured. `pgrep` and `lsof` are node-free tools. */
-const capture = (command, ...args) =>
-  new Promise((resolve) => {
+const capture = (command: string, ...args: string[]): Promise<string> =>
+  new Promise<string>((resolve) => {
     const proc = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] });
     let text = "";
-    proc.stdout.on("data", (chunk) => {
+    proc.stdout?.on("data", (chunk: Buffer) => {
       text += chunk.toString("utf8");
     });
     proc.on("error", () => resolve(""));
@@ -278,7 +567,7 @@ const capture = (command, ...args) =>
  * those are killed. Foreign hubs — a hub on the default port, outside this run's tree
  * — are never touched.
  */
-const sweepStaleHubs = async () => {
+const sweepStaleHubs = async (): Promise<void> => {
   const found = await capture("pgrep", "-f", "api-hub/index.ts");
   const pids = found
     .split("\n")
@@ -311,11 +600,11 @@ const sweepStaleHubs = async () => {
 };
 
 /** Bind-probe the scratch port: "free" is the proof a hub let go of it. */
-const portStateOf = (host, port = PORT) =>
-  new Promise((resolve) => {
+const portStateOf = (host: string, port: number = PORT): Promise<string> =>
+  new Promise<string>((resolve) => {
     const probe = createServer();
     probe.once("error", (error) => {
-      resolve(String(error.code ?? "unknown"));
+      resolve(errorCode(error));
     });
     probe.listen(port, host, () => {
       probe.close(() => resolve("free"));
@@ -323,7 +612,7 @@ const portStateOf = (host, port = PORT) =>
   });
 
 /** The harness shape, checked field by field as it arrives over HTTP. */
-const shapeOk = (harness) =>
+const shapeOk = (harness: HarnessInfo): boolean =>
   typeof harness.id === "string" &&
   typeof harness.cwd === "string" &&
   harness.model !== null &&
@@ -334,20 +623,25 @@ const shapeOk = (harness) =>
   typeof harness.blocked === "boolean";
 
 /** The harness of one child, matched by the cwd the child was started in. */
-const findHarness = (list, child) => list.find((harness) => harness.cwd === child.cwd);
+const findHarness = (list: HarnessInfo[], child: { cwd: string }): HarnessInfo | undefined =>
+  list.find((harness) => harness.cwd === child.cwd);
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number): Promise<void> =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * The hub's published state, kept current by one recursive poller so every wait's
  * condition stays synchronous. Discovery, `blocked`, `idle` and the client count are
  * all read from this snapshot, never from a fresh request inside a polling loop.
  */
-const live = { harnesses: [], health: null };
+const live: { harnesses: HarnessInfo[]; health: ApiJsonObject | null } = {
+  harnesses: [],
+  health: null,
+};
 const poller = { stop: true };
-const startPoller = (host) => {
+const startPoller = (host: string): Promise<void> => {
   poller.stop = false;
-  const tick = async () => {
+  const tick = async (): Promise<void> => {
     if (poller.stop) return;
     try {
       const list = await get(host, "/api/harnesses", T.http);
@@ -368,11 +662,15 @@ const startPoller = (host) => {
 };
 
 /** Dependent waits recurse; a timeout on every one of them. */
-const waitFor = async (label, timeoutMs, condition) => {
+const waitFor = async <T>(
+  label: string,
+  timeoutMs: number,
+  condition: () => T | false | null,
+): Promise<T> => {
   const startedAt = Date.now();
-  const tick = async () => {
+  const tick = async (): Promise<T> => {
     const value = condition();
-    if (value !== undefined && value !== false && value !== null) return value;
+    if (value !== false && value !== null) return value;
     if (Date.now() - startedAt > timeoutMs) failLoudly(`timeout waiting for ${label}`);
     await sleep(200);
     return tick();
@@ -385,7 +683,11 @@ const waitFor = async (label, timeoutMs, condition) => {
  * probe is the one here. `waitFor`'s condition must be synchronous, because a
  * Promise is truthy whatever the port is doing, so an async probe gets this.
  */
-const waitForAsync = async (label, timeoutMs, probe) => {
+const waitForAsync = async (
+  label: string,
+  timeoutMs: number,
+  probe: () => Promise<string>,
+): Promise<string> => {
   const startedAt = Date.now();
   const tick = async () => {
     const value = await probe();
@@ -404,11 +706,11 @@ const waitForAsync = async (label, timeoutMs, probe) => {
 // ANSI spans arrive in the footer text pi reports over RPC; stripping them is the
 // whole reason this regex matches a control character.
 // oxlint-disable-next-line no-control-regex
-const stripAnsi = (text) => text.replace(/\u001b\[[0-9;]*m/g, "");
+const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*m/g, "");
 
-const scratchPath = (...parts) => join(SCRATCH, ...parts);
+const scratchPath = (...parts: string[]): string => join(SCRATCH, ...parts);
 
-const makeTree = () => {
+const makeTree = (): void => {
   rmSync(SCRATCH, { recursive: true, force: true });
   for (const dir of [
     "",
@@ -445,7 +747,12 @@ const makeTree = () => {
             apiKey: "local",
             baseUrl: PROVIDER_BASE_URL,
             models: [
-              { contextWindow: 262144, id: PROVIDER_MODEL, input: ["text"], reasoning: true },
+              {
+                contextWindow: PROVIDER.contextWindow,
+                id: PROVIDER_MODEL,
+                input: ["text"],
+                reasoning: PROVIDER.reasoning,
+              },
             ],
           },
         },
@@ -457,7 +764,7 @@ const makeTree = () => {
 };
 
 /** The bind address: this machine's LAN IPv4, resolved, never hardcoded. */
-const lanAddress = () => {
+const lanAddress = (): string | null => {
   const interfaces = networkInterfaces();
   const names = ["en0", "en1"];
   for (const name of names) {
@@ -477,7 +784,7 @@ const lanAddress = () => {
  * The machine settings one leg's processes read: the `pi-to-go` namespace in the
  * scratch agent directory, which both the hub and every child pi inherit.
  */
-const legConfig = (host, over = {}) => ({
+const legConfig = (host: string, over: LegOverrides = {}): LegConfig => ({
   port: over.port ?? PORT,
   bind: host,
   // The address, not a hostname: nothing has to resolve for the driver to reach it.
@@ -488,7 +795,7 @@ const legConfig = (host, over = {}) => ({
 });
 
 /** Write the namespace into the scratch agent directory's settings file. */
-const writeSettings = (config) => {
+const writeSettings = (config: LegConfig): void => {
   writeFileSync(
     scratchPath("agent", "settings.json"),
     `${JSON.stringify({ "pi-to-go": config }, null, 2)}\n`,
@@ -497,25 +804,26 @@ const writeSettings = (config) => {
 };
 
 /** The environment a leg's processes share: scratch agent dir and scratch home. */
-const legEnv = (base) => ({
+const legEnv = (base: string): NodeJS.ProcessEnv => ({
   ...process.env,
   HOME: scratchPath(base),
   PI_CODING_AGENT_DIR: scratchPath("agent"),
 });
 
-const hubUrl = (host) => `http://${host}:${String(PORT)}`;
+const hubUrl = (host: string): string => `http://${host}:${String(PORT)}`;
 
 // --- The api-hub process ---
 
 /** Spawn the hub detached, exactly as a bridge spawns it. */
-const startHub = (base, host, over = {}) => {
+const startHub = (base: string, host: string, over: LegOverrides = {}): HubProcess => {
   writeSettings(legConfig(host, over));
+  // SAFETY: stdio is ignored and the hub never reads its streams; only exits is extra.
   const proc = spawn(process.execPath, [HUB_ENTRY], {
     cwd: scratchPath(base),
     env: legEnv(base),
     detached: true,
     stdio: "ignore",
-  });
+  }) as HubProcess;
   proc.exits = [];
   proc.on("exit", (code, signal) => {
     proc.exits.push({ code, signal });
@@ -525,7 +833,7 @@ const startHub = (base, host, over = {}) => {
   return track(proc, `api-hub/${base}`);
 };
 
-const readLog = (base) => {
+const readLog = (base: string): string => {
   try {
     return readFileSync(scratchPath(base, ".pi-to-go", "hub.log"), "utf8");
   } catch {
@@ -533,7 +841,7 @@ const readLog = (base) => {
   }
 };
 
-const logLines = (base) =>
+const logLines = (base: string): string[] =>
   readLog(base)
     .split("\n")
     .map((line) => line.trim())
@@ -541,10 +849,10 @@ const logLines = (base) =>
 
 // --- HTTP ---
 
-const get = async (host, path, timeoutMs) => {
+const get = async (host: string, path: string, timeoutMs: number): Promise<HttpResult> => {
   const res = await fetch(`${hubUrl(host)}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
   const text = await res.text();
-  let json = null;
+  let json: ApiJsonObject | null = null;
   try {
     json = JSON.parse(text);
   } catch {
@@ -553,7 +861,12 @@ const get = async (host, path, timeoutMs) => {
   return { status: res.status, text, json, headers: res.headers };
 };
 
-const post = async (host, path, body, timeoutMs) => {
+const post = async (
+  host: string,
+  path: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<HttpResult> => {
   const res = await fetch(`${hubUrl(host)}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: hubUrl(host) },
@@ -561,13 +874,13 @@ const post = async (host, path, body, timeoutMs) => {
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
-  let json = null;
+  let json: ApiJsonObject | null = null;
   try {
     json = JSON.parse(text);
   } catch {
     json = null;
   }
-  return { status: res.status, text, json };
+  return { status: res.status, text, json, headers: res.headers };
 };
 
 // --- The page's one-file contract ---
@@ -586,7 +899,7 @@ const PALETTE_MARKER = "--pi-accent";
 const PAGE_MOUNT_IDS = ["rail", "chat", "composer", "footer"];
 
 /** Every quoted `src=`/`href=` value in a page, in source order. */
-const srcHrefValues = (html) =>
+const srcHrefValues = (html: string): string[] =>
   [...html.matchAll(/\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)].map(
     (match) => match[1] ?? match[2] ?? "",
   );
@@ -599,13 +912,20 @@ const srcHrefValues = (html) =>
 // browser, no disk I/O, no new dependency.
 
 /** The body of the page's one inline script, null when the page has none. */
-const pageScriptOf = (html) => {
+const pageScriptOf = (html: string): string | null => {
   const match = html.match(/<script>([\s\S]*?)<\/script>/);
-  return match === null ? null : match[1];
+  return match === null ? null : (match[1] ?? null);
+};
+
+/** The page's inline script, failing loudly when the page carries none. */
+const mustPageScript = (served: string): string => {
+  const script = pageScriptOf(served);
+  if (script !== null) return script;
+  return failLoudly("the served page carries no inline script to exercise");
 };
 
 /** One stub DOM node: enough shape for `el`, `clear`, `renderChat` and `follow`. */
-const stubNode = (name) => ({
+const stubNode = (name: string): StubNode => ({
   name,
   className: "",
   hidden: false,
@@ -615,23 +935,23 @@ const stubNode = (name) => ({
   clientHeight: 0,
   children: [],
   textContent: "",
-  appendChild(child) {
+  appendChild(child: StubNode): StubNode {
     this.children.push(child);
     return child;
   },
-  removeChild(child) {
+  removeChild(child: StubNode): StubNode {
     const index = this.children.indexOf(child);
     if (index >= 0) this.children.splice(index, 1);
     return child;
   },
   addEventListener() {},
-  get firstChild() {
-    return this.children.length === 0 ? null : this.children[0];
+  get firstChild(): StubNode | null {
+    return this.children.length === 0 ? null : (this.children[0] ?? null);
   },
 });
 
 /** Every node under `node` carrying `className`, in document order. */
-const nodesWithClass = (node, className, found = []) => {
+const nodesWithClass = (node: StubNode, className: string, found: StubNode[] = []): StubNode[] => {
   if (typeof node.className === "string" && node.className.split(" ").includes(className)) {
     found.push(node);
   }
@@ -640,33 +960,39 @@ const nodesWithClass = (node, className, found = []) => {
 };
 
 /** True when a needle occurs exactly once: the count a no-duplication leg asserts. */
-const exactlyOnce = (value) => value === 1;
+const exactlyOnce = (value: number): boolean => value === 1;
 
 /** The text a node renders: its own, or its descendants' joined. */
-const renderedText = (node) =>
+const renderedText = (node: StubNode): string =>
   node.children.length === 0 ? node.textContent : node.children.map(renderedText).join("");
 
 /** A stubbed `fetch` response: the page reads `response.json()` and nothing else. */
-const stubResponse = (body) => ({ ok: true, json: () => Promise.resolve(body) });
+const stubResponse = (body: unknown): { ok: true; json: () => Promise<unknown> } => ({
+  ok: true,
+  json: () => Promise.resolve(body),
+});
 
 /** The stubbed browser the page's script runs against: DOM, location, fetch, EventSource. */
-const stubPageWorld = (options = {}) => {
+const stubPageWorld = (options: StubWorldOptions = {}): StubWorld => {
   // The ids the page actually has; nothing for a panel or a log that no longer exists.
   const ids = ["rail", "chat", "prompt", "hint", "footer", "form"];
-  const byId = new Map(ids.map((id) => [id, stubNode(id)]));
+  const byId = new Map<string, StubNode>(ids.map((id) => [id, stubNode(id)]));
   /** Every stream the page opened, in order. */
-  const eventSources = [];
+  const eventSources: string[] = [];
   const document = {
-    createElement: (name) => stubNode(name),
-    createTextNode: (text) => ({
+    createElement: (name: string) => stubNode(name),
+    createTextNode: (text: unknown) => ({
       name: "#text",
       className: "",
       children: [],
       textContent: String(text),
     }),
-    getElementById: (id) => {
-      if (!byId.has(id)) byId.set(id, stubNode(id));
-      return byId.get(id);
+    getElementById: (id: string): StubNode => {
+      const existing = byId.get(id);
+      if (existing !== undefined) return existing;
+      const created = stubNode(id);
+      byId.set(id, created);
+      return created;
     },
     addEventListener: () => {},
     visibilityState: "visible",
@@ -681,8 +1007,8 @@ const stubPageWorld = (options = {}) => {
   };
   const response = stubResponse;
   /** Every path the page fetched, so a leg can assert what it asked for. */
-  const fetches = [];
-  const fetchStub = (path) => {
+  const fetches: string[] = [];
+  const fetchStub = (path: unknown): Promise<{ ok: true; json: () => Promise<unknown> }> => {
     fetches.push(String(path));
     if (String(path).includes("health")) {
       return Promise.resolve(
@@ -702,17 +1028,19 @@ const stubPageWorld = (options = {}) => {
       response({ protocol: PROTOCOL_TAG, harnesses: options.harnesses ?? [] }),
     );
   };
-  const context = createContext(undefined);
+  // SAFETY: vm creates the page script's global from this stubbed object, and the script defines applyFrame, render*, and state on it.
+  const context = createContext(undefined) as unknown as PageContext;
   Object.assign(context, {
     document,
     window,
     fetch: fetchStub,
     EventSource: class ScratchEventSource {
-      constructor(url) {
-        this.url = url;
+      url: string;
+      constructor(url: unknown) {
+        this.url = String(url);
         eventSources.push(String(url));
       }
-      close() {}
+      close(): void {}
     },
     setInterval: () => 0,
     clearInterval: () => {},
@@ -722,19 +1050,22 @@ const stubPageWorld = (options = {}) => {
   return { context, byId, fetches, eventSources };
 };
 
+/** One stub node by id; the page's own mount ids are always present. */
+const nodeOrFail = (byId: Map<string, StubNode>, id: string): StubNode =>
+  byId.get(id) ?? failLoudly(`the stub page has no node #${id}`);
+
 /**
  * Drive the served page's reducer through one frame sequence and report what it
  * produced. `applyFrame` runs with no rendering in play, so the purity of the reducer
  * is measured, not assumed: a reducer that touched the DOM would show up as chat
  * children appearing before any render.
  */
-const pageReducerFacts = async (served) => {
-  const script = pageScriptOf(served);
-  if (script === null) failLoudly("the served page carries no inline script to exercise");
+const pageReducerFacts = async (served: string): Promise<ReducerFacts> => {
+  const script = mustPageScript(served);
   const { context, byId } = stubPageWorld();
   runInContext(script, context, { filename: "served-page-inline-script" });
   await sleep(0);
-  const chat = byId.get("chat");
+  const chat = nodeOrFail(byId, "chat");
   const frames = [
     { type: "user", at: 2, text: "Name three mountains.", origin: "bridge", reqId: "req-op1" },
     { type: "turn_start", at: 3 },
@@ -748,20 +1079,23 @@ const pageReducerFacts = async (served) => {
   context.renderChat();
   const userRowsBeforeDelta = nodesWithClass(chat, "user").length;
   const asstRowsBeforeDelta = nodesWithClass(chat, "asst").length;
-  const userTextBeforeDelta = nodesWithClass(chat, "user").map((row) => renderedText(row))[0];
+  const userTextBeforeDelta = nodesWithClass(chat, "user").map((row) => renderedText(row))[0] ?? "";
   // The rest of the sequence, applied with no render in between: purity probe. The
   // chat's child count is captured after the first render; a reducer that touched the
   // DOM would move it, and a reducer that does not leaves it exactly where it was.
-  let state = opened;
   const baseChildren = chat.children.length;
-  const appliedOnly = [];
-  for (const frame of frames.slice(1)) {
-    state = context.applyFrame(state, frame);
-    appliedOnly.push(chat.children.length);
-  }
+  const applied = frames.slice(1).reduce<{ state: PageState; counts: number[] }>(
+    (acc, frame) => {
+      const next = context.applyFrame(acc.state, frame);
+      return { state: next, counts: [...acc.counts, chat.children.length] };
+    },
+    { state: opened, counts: [] },
+  );
+  const state = applied.state;
+  const appliedOnly = applied.counts;
   context.state = state;
   context.renderChat();
-  const turn = state.live[0];
+  const turn = state.live[0] ?? failLoudly("the reducer produced no live turn");
   const userRows = nodesWithClass(chat, "user");
   const stopRows = nodesWithClass(chat, "stop");
   return {
@@ -793,14 +1127,13 @@ const pageReducerFacts = async (served) => {
  * The single status strip, rendered for one harness: every fact the page knows must
  * appear, and none of them twice.
  */
-const pageStatusStripFacts = async (served) => {
-  const script = pageScriptOf(served);
-  if (script === null) failLoudly("the served page carries no inline script to exercise");
+const pageStatusStripFacts = async (served: string): Promise<StatusStripFacts> => {
+  const script = mustPageScript(served);
   const { context, byId } = stubPageWorld();
   runInContext(script, context, { filename: "served-page-inline-script" });
   await sleep(0);
   context.state.clients = 2;
-  const harness = {
+  const harness: HarnessInfo = {
     id: "4f8ca9",
     cwd: "/repo/app",
     model: { provider: "lan", id: "test-model" },
@@ -814,10 +1147,10 @@ const pageStatusStripFacts = async (served) => {
   // The rail is where a harness is named and where the selected one is marked, so the
   // id is asserted there: it must not be lost, and it must not be repeated below.
   context.renderRail([harness]);
-  const footer = byId.get("footer");
+  const footer = nodeOrFail(byId, "footer");
   const text = renderedText(footer);
-  const railText = renderedText(byId.get("rail"));
-  const count = (needle) => text.split(needle).length - 1;
+  const railText = renderedText(nodeOrFail(byId, "rail"));
+  const count = (needle: string): number => text.split(needle).length - 1;
   return {
     text,
     app: count("pi-to-go"),
@@ -831,7 +1164,7 @@ const pageStatusStripFacts = async (served) => {
     blocked: count("blocked"),
     url: count("url:"),
     clients: count("2 clients connected"),
-    headerPresent: byId.has("header") && byId.get("header").children.length > 0,
+    headerPresent: (byId.get("header")?.children.length ?? 0) > 0,
   };
 };
 
@@ -840,10 +1173,9 @@ const pageStatusStripFacts = async (served) => {
  * selected, then report what the page did by itself: the harness it adopted, the
  * history it read and the stream it opened.
  */
-const pageAutoSelectFacts = async (served) => {
-  const script = pageScriptOf(served);
-  if (script === null) failLoudly("the served page carries no inline script to exercise");
-  const harnesses = [
+const pageAutoSelectFacts = async (served: string): Promise<AutoSelectFacts> => {
+  const script = mustPageScript(served);
+  const harnesses: HarnessInfo[] = [
     {
       id: "aaaaaa",
       cwd: "/repo/one",
@@ -872,8 +1204,8 @@ const pageAutoSelectFacts = async (served) => {
     selected: context.state.harnessId,
     historyFor: fetches.filter((path) => path.includes("/history")),
     streams: eventSources,
-    firstId: harnesses[0].id,
-    secondId: harnesses[1].id,
+    firstId: harnesses[0]?.id ?? "",
+    secondId: harnesses[1]?.id ?? "",
   };
 };
 
@@ -885,7 +1217,11 @@ const pageAutoSelectFacts = async (served) => {
  * every body in the origin leg dies at a guard . The socket stays open for
  * the leg: closing it would prune the row and arm the hub's grace exit.
  */
-const registerScratchHarness = (base, harness, protocol = PROTOCOL_TAG) =>
+const registerScratchHarness = (
+  base: string,
+  harness: Record<string, unknown>,
+  protocol: string = PROTOCOL_TAG,
+): Promise<Socket> =>
   new Promise((resolve, reject) => {
     const socket = createConnection(scratchPath(base, ".pi-to-go", "hub.sock"));
     socket.once("error", (error) => {
@@ -903,7 +1239,11 @@ const registerScratchHarness = (base, harness, protocol = PROTOCOL_TAG) =>
  * with something other than "free" — the protocol gate's discovery reads.
  * Timeouts are loud (a fail, never an assertion), so it adds no assertion count.
  */
-const waitForProbe = async (label, timeoutMs, probe) => {
+const waitForProbe = async (
+  label: string,
+  timeoutMs: number,
+  probe: () => Promise<boolean>,
+): Promise<boolean> => {
   const startedAt = Date.now();
   const tick = async () => {
     const value = await probe();
@@ -916,18 +1256,23 @@ const waitForProbe = async (label, timeoutMs, probe) => {
 };
 
 /** HTTP GET on an explicit scratch port: the protocol gate's hub is not the run hub. */
-const getOnPort = async (host, port, path, timeoutMs) => {
+const getOnPort = async (
+  host: string,
+  port: number,
+  path: string,
+  timeoutMs: number,
+): Promise<HttpResult> => {
   const res = await fetch(`http://${host}:${String(port)}${path}`, {
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
-  let json = null;
+  let json: ApiJsonObject | null = null;
   try {
     json = JSON.parse(text);
   } catch {
     json = null;
   }
-  return { status: res.status, text, json };
+  return { status: res.status, text, json, headers: res.headers };
 };
 
 // --- SSE stream client ---
@@ -937,13 +1282,17 @@ const getOnPort = async (host, port, path, timeoutMs) => {
  * client keeps every frame with its arrival time, so cadence and ordering are
  * assertable, and `done` records the hub closing the stream.
  */
-const openStream = async (host, id, label) => {
+const openStream = async (
+  host: string,
+  id: string | null,
+  label: string,
+): Promise<StreamClient> => {
   const controller = new AbortController();
-  const res = await fetch(`${hubUrl(host)}/api/harness/${id}/stream`, {
+  const res = await fetch(`${hubUrl(host)}/api/harness/${String(id)}/stream`, {
     signal: controller.signal,
   });
   const status = res.status;
-  const client = {
+  const client: StreamClient = {
     id,
     label,
     status,
@@ -953,12 +1302,12 @@ const openStream = async (host, id, label) => {
     reader: null,
     openedAt: Date.now(),
   };
-  log(`stream ${label}: GET /api/harness/${id}/stream -> ${String(status)}`);
+  log(`stream ${label}: GET /api/harness/${String(id)}/stream -> ${String(status)}`);
   if (!res.ok || res.body === null) return client;
   const reader = res.body.getReader();
   client.reader = reader;
   let fragment = "";
-  const push = (chunk) => {
+  const push = (chunk: Uint8Array): void => {
     // `reader.read()` hands back a Uint8Array: `Array.prototype.toString` ignores the
     // encoding argument, so the bytes must go through Buffer to become text.
     fragment += Buffer.from(chunk).toString("utf8");
@@ -974,7 +1323,7 @@ const openStream = async (host, id, label) => {
       }
     }
   };
-  const pump = async () => {
+  const pump = async (): Promise<void> => {
     const chunk = await reader.read();
     if (chunk.done) {
       client.done = true;
@@ -992,27 +1341,33 @@ const openStream = async (host, id, label) => {
   return client;
 };
 
-const closeStream = (client) => {
+const closeStream = (client: StreamClient): void => {
   client.controller.abort();
 };
 
-const frameTypes = (client) => client.frames.map((entry) => entry.frame.type);
+const frameTypes = (client: StreamClient): string[] =>
+  client.frames.map((entry) => entry.frame.type);
 
 /** The frames of one type, in arrival order. */
-const framesOf = (client, type) =>
+const framesOf = (client: StreamClient, type: string): RpcFrame[] =>
   client.frames.filter((entry) => entry.frame.type === type).map((entry) => entry.frame);
 
 /**
  * The stream's whole frame census, hub-stamped and client-arrived. A failed stream
  * assertion prints this, so the run reports the frames it saw.
  */
-const frameCensus = (client) =>
+const frameCensus = (client: StreamClient): string[] =>
   client.frames.map(
     (entry) =>
       `${entry.frame.type}@hub+${String(entry.frame.at - client.openedAt)}/in+${String(entry.at - client.openedAt)}`,
   );
 
-const waitForFrame = (client, timeoutMs, label, predicate) =>
+const waitForFrame = (
+  client: StreamClient,
+  timeoutMs: number,
+  label: string,
+  predicate: (frame: RpcFrame, at: number) => boolean,
+): Promise<StreamFrame> =>
   waitFor(
     `${label}: a ${client.label} stream frame (${client.frames.length} seen: ${frameTypes(client).join(",")})`,
     timeoutMs,
@@ -1025,7 +1380,7 @@ const waitForFrame = (client, timeoutMs, label, predicate) =>
 // --- The RPC child ---
 
 /** Answer shapes for the blocking `extension_ui_request` methods. */
-const uiResponse = (request) => {
+const uiResponse = (request: UiRequest): UiResponse => {
   if (request.method === "confirm")
     return { type: "extension_ui_response", id: request.id, confirmed: true };
   if (request.method === "input")
@@ -1041,7 +1396,12 @@ const uiResponse = (request) => {
  * carry an id and the matching `response` resolves the waiter; UI requests are
  * recorded so a blocking one can be answered on demand.
  */
-const startChild = (name, host, base, extraExtensions) => {
+const startChild = (
+  name: string,
+  host: string,
+  base: string,
+  extraExtensions: string[],
+): RpcChild => {
   const extensions = [BRIDGE, ...extraExtensions];
   const args = [
     "--mode",
@@ -1066,12 +1426,13 @@ const startChild = (name, host, base, extraExtensions) => {
   // The child and the hub it spawns read the same scratch settings and resolve the
   // same `~/.pi-to-go` socket: the leg's scratch home directory.
   writeSettings(legConfig(host));
+  // SAFETY: stdio is piped and read below; the spawn call guarantees the three streams.
   const proc = spawn("pi", args, {
     cwd: scratchPath(`h-${name}`),
     env: legEnv(base),
     stdio: ["pipe", "pipe", "pipe"],
-  });
-  const child = {
+  }) as RpcChildProcess;
+  const child: RpcChild = {
     name,
     proc,
     cwd: scratchPath(`h-${name}`),
@@ -1089,7 +1450,7 @@ const startChild = (name, host, base, extraExtensions) => {
   };
   report.children.push(child);
   let fragment = "";
-  proc.stdout.on("data", (chunk) => {
+  proc.stdout.on("data", (chunk: Buffer) => {
     fragment += chunk.toString("utf8");
     const parts = fragment.split("\n");
     fragment = parts.pop() ?? "";
@@ -1098,17 +1459,18 @@ const startChild = (name, host, base, extraExtensions) => {
       dispatch(child, line);
     }
   });
-  proc.stderr.on("data", (chunk) => {
+  proc.stderr.on("data", (chunk: Buffer) => {
     child.errors.push(chunk.toString("utf8").trim());
   });
   track(proc, `pi/${name}`);
   return child;
 };
 
-const dispatch = (child, line) => {
-  let message;
+const dispatch = (child: RpcChild, line: string): void => {
+  let message: RpcMessage;
   try {
-    message = JSON.parse(line);
+    // SAFETY: JSON.parse yields the hub's JSONL line; each field is checked where the protocol reads it.
+    message = JSON.parse(line) as RpcMessage;
   } catch {
     child.errors.push(`unparseable rpc line ${JSON.stringify(line.slice(0, 120))}`);
     return;
@@ -1142,41 +1504,45 @@ const dispatch = (child, line) => {
  * only after the dialog is answered — waiting for it first would wait on an answer
  * the driver has not given.
  */
-const rpcFire = (child, command) => {
+const rpcFire = (child: RpcChild, command: Record<string, unknown>): string => {
   child.seq += 1;
   const id = `${child.name}-${String(child.seq)}`;
   child.proc.stdin.write(`${JSON.stringify({ ...command, id })}\n`);
   return id;
 };
 
-const answerUi = (child, request) => {
+const answerUi = (child: RpcChild, request: UiRequest): UiResponse => {
   const response = uiResponse(request);
   child.answers.push(response);
   child.proc.stdin.write(`${JSON.stringify(response)}\n`);
   return response;
 };
 
-const lastStatus = (child) => {
+const lastStatus = (child: RpcChild): string => {
   const last = child.statuses[child.statuses.length - 1];
   return last === undefined ? "" : stripAnsi(last.statusText ?? "");
 };
 
-const eventCount = (child, type) => child.events.filter((event) => event.type === type).length;
+const eventCount = (child: RpcChild, type: string): number =>
+  child.events.filter((event) => event.type === type).length;
 
 /**
  * The whole list, in order. Independent waits run under `Promise.all`; legs that
  * depend on each other are one async function that recurses into the next. Every wait
  * carries a timeout; the first failed assertion throws and `main` tears everything down.
  */
-const run = async () => {
-  const host = lanAddress();
-  if (host === null) failLoudly("no non-loopback IPv4 here: the api-hub has no address to bind");
+const run = async (): Promise<void> => {
+  const host =
+    lanAddress() ?? failLoudly("no non-loopback IPv4 here: the api-hub has no address to bind");
   log(`bind and advertise host: ${host}`);
   makeTree();
 
   // --- Provider first, loudly. Unreachable ends the run: no gating, no skipping ---
-  const provider = await fetch(PROVIDER_MODELS_URL, { signal: AbortSignal.timeout(T.provider) })
-    .then(async (res) => ({ status: res.status, json: await res.json() }))
+  const provider: { status: number; json: ProviderModels | null; error?: string } = await fetch(
+    PROVIDER_MODELS_URL,
+    { signal: AbortSignal.timeout(T.provider) },
+  )
+    .then(async (res) => ({ status: res.status, json: (await res.json()) as ProviderModels }))
     .catch((error) => ({ status: 0, json: null, error: String(error.code ?? error.message) }));
   const providerIds = (provider.json?.data ?? []).map((entry) => entry.id);
   check(
@@ -1186,7 +1552,11 @@ const run = async () => {
   );
 
   // --- The scratch port, asserted free before anything binds it ---
-  check("0-scratch-port-is-not-the-default", PORT !== DEFAULT_PORT, `scratch port ${String(PORT)}`);
+  check(
+    "0-scratch-port-is-not-the-default",
+    String(PORT) !== String(DEFAULT_PORT),
+    `scratch port ${String(PORT)}`,
+  );
   // A hub from an earlier run exits 5s after its last bridge disconnects, so the
   // port can still be held for a moment. Bounded wait, then the same assertion: a
   // port that never frees is still a failure.
@@ -1240,7 +1610,7 @@ const run = async () => {
     "0-harnesses-endpoint-answers",
     emptyList.status === 200 &&
       emptyList.json?.protocol === PROTOCOL_TAG &&
-      Array.isArray(emptyList.json.harnesses),
+      Array.isArray(emptyList.json?.harnesses),
     `GET /api/harnesses -> ${String(emptyList.status)} ${JSON.stringify(emptyList.json)}`,
   );
 
@@ -1278,9 +1648,9 @@ const run = async () => {
     "0-page-selects-the-first-harness-by-itself",
     autoSelect.selected === autoSelect.firstId &&
       autoSelect.historyFor.length === 1 &&
-      autoSelect.historyFor[0].includes(autoSelect.firstId) &&
+      autoSelect.historyFor[0]?.includes(autoSelect.firstId) === true &&
       autoSelect.streams.length === 1 &&
-      autoSelect.streams[0].endsWith(`/api/harness/${autoSelect.firstId}/stream`),
+      autoSelect.streams[0]?.endsWith(`/api/harness/${autoSelect.firstId}/stream`) === true,
     `page opened with two harnesses: selected ${JSON.stringify(autoSelect.selected)} (first is ${JSON.stringify(autoSelect.firstId)}, second ${JSON.stringify(autoSelect.secondId)}), history read ${JSON.stringify(autoSelect.historyFor)}, streams opened ${JSON.stringify(autoSelect.streams)}`,
   );
 
@@ -1316,7 +1686,7 @@ const run = async () => {
     if (first === undefined || second === undefined) return false;
     return { list, first, second };
   });
-  const bridged = (child) => {
+  const bridged = (child: RpcChild): boolean => {
     const footer = lastStatus(child);
     return footer.includes("id:") && footer.includes("url:") && !footer.includes("api-hub failed");
   };
@@ -1618,7 +1988,7 @@ const run = async () => {
     return { streamA, settledCount: rows.length };
   };
 
-  const [streamB, legA] = await Promise.all([keepaliveLeg(), chatLeg()]);
+  const [streamB, legA] = await Promise.all([keepaliveLeg(), chatLeg()] as const);
 
   // --- abort a long run; the harness goes idle and takes the next prompt ---
   const longRun = await post(
@@ -1856,8 +2226,8 @@ const run = async () => {
   holder.on("connection", (socket) => {
     socket.destroy();
   });
-  const held = await new Promise((resolve) => {
-    holder.once("error", (error) => resolve(String(error.code ?? "unknown")));
+  const held = await new Promise<string>((resolve) => {
+    holder.once("error", (error) => resolve(errorCode(error)));
     holder.listen(PORT, host, () => resolve("holding"));
   });
   check(
@@ -1868,7 +2238,8 @@ const run = async () => {
   const rival = startHub("occ", host);
   const rivalExit = await waitFor("the rival hub to exit", T.refusal, () => {
     const exits = rival.exits;
-    return exits.length > 0 ? exits[0] : false;
+    const first = exits[0];
+    return first === undefined ? false : first;
   });
   const refusal = logLines("occ").find((line) => line.startsWith("api-hub failed — "));
   check(
@@ -1879,7 +2250,7 @@ const run = async () => {
   // Every wait here is bounded, this one included: a holder that never answers its
   // close is a hang, and a hang is the failure this driver must never have.
   const released = await Promise.race([
-    new Promise((resolve) => holder.close(() => resolve("released"))),
+    new Promise<string>((resolve) => holder.close(() => resolve("released"))),
     sleep(8_000).then(() => "close-never-answered"),
   ]);
   if (released !== "released") failLoudly(`the port holder would not close (${released})`);
@@ -1906,7 +2277,7 @@ const run = async () => {
     liveHistory.status === 200 && Array.isArray(liveHistory.json?.turns),
     `GET history -> ${String(liveHistory.status)} ${JSON.stringify(liveHistory.json)}`,
   );
-  const dPid = d.proc.pid;
+  const dPid = d.proc.pid ?? 0;
   let stopped = false;
   try {
     process.kill(dPid, "SIGSTOP");
@@ -1948,7 +2319,7 @@ const run = async () => {
   // observable as that 400 and a guard failure as the origin 400.
   check(
     "16-origin-scratch-port-is-not-the-default",
-    ORIGIN_PORT !== DEFAULT_PORT && ORIGIN_PORT !== PORT,
+    String(ORIGIN_PORT) !== String(DEFAULT_PORT) && String(ORIGIN_PORT) !== String(PORT),
     `origin port ${String(ORIGIN_PORT)}, run port ${String(PORT)}, plan port ${String(DEFAULT_PORT)}`,
   );
   const originPortState = await portStateOf(host, ORIGIN_PORT);
@@ -1985,9 +2356,9 @@ const run = async () => {
     },
   };
   const fakeBridge = await registerScratchHarness("origin", scratchHarness);
-  const originChat = async (origin) => {
-    const headers = { "Content-Type": "application/json" };
-    if (origin !== undefined) headers.Origin = origin;
+  const originChat = async (origin?: string): Promise<string> => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (origin !== undefined) headers["Origin"] = origin;
     const res = await fetch(`http://${host}:${String(ORIGIN_PORT)}/api/harness/c9fak0/chat`, {
       method: "POST",
       headers,
@@ -1995,7 +2366,7 @@ const run = async () => {
       signal: AbortSignal.timeout(T.http),
     });
     const payload = await res.text();
-    let json = null;
+    let json: { code?: string; error?: string } | null = null;
     try {
       json = JSON.parse(payload);
     } catch {
@@ -2052,7 +2423,7 @@ const run = async () => {
     () =>
       logLines("proto").find((candidate) => candidate.startsWith("api-hub listening on ")) ?? false,
   );
-  const protoHarness = (id) => ({
+  const protoHarness = (id: string): Record<string, unknown> => ({
     id,
     pid: process.pid,
     cwd: SCRATCH,
@@ -2076,12 +2447,12 @@ const run = async () => {
     },
   );
   const refusedBridge = await registerScratchHarness("proto", protoHarness("c11bad0"), "1");
-  let refusedClosed = false;
+  const refusedState = { closed: false };
   refusedBridge.on("close", () => {
-    refusedClosed = true;
+    refusedState.closed = true;
   });
   const socketGone = await waitForProbe("the refused bridge's socket to close", T.refusal, () =>
-    Promise.resolve(refusedClosed === true),
+    Promise.resolve(refusedState.closed === true),
   );
   const refusalLine = logLines("proto").find(
     (line) => line.includes("protocol mismatch") && line.includes("c11bad0"),
@@ -2092,19 +2463,19 @@ const run = async () => {
     "17-protocol-1-register-is-refused-and-protocol-2-registers",
     published === true &&
       socketGone === true &&
-      refusedClosed === true &&
+      refusedState.closed === true &&
       refusalLine !== undefined &&
       refusalLine.includes("reported 1") &&
       refusalLine.includes(`hub protocol is ${PROTOCOL_TAG}`) &&
       protoIds.includes("c11ok00") &&
       !protoIds.includes("c11bad0"),
-    `hub on port ${String(PROTO_PORT)} (${JSON.stringify(protoListening)}); protocol "${PROTOCOL_TAG}" bridge c11ok00 published; protocol "1" bridge c11bad0 refused — log ${JSON.stringify(refusalLine)}, socket closed ${String(refusedClosed)}; discovery ids ${JSON.stringify(protoIds)}`,
+    `hub on port ${String(PROTO_PORT)} (${JSON.stringify(protoListening)}); protocol "${PROTOCOL_TAG}" bridge c11ok00 published; protocol "1" bridge c11bad0 refused — log ${JSON.stringify(refusalLine)}, socket closed ${String(refusedState.closed)}; discovery ids ${JSON.stringify(protoIds)}`,
   );
   goodBridge.destroy();
 };
 
 /** A capped tail of a long list, with the whole count: a failure report stays readable. */
-const tail = (list, n = 40) =>
+const tail = (list: unknown[], n: number = 40): string =>
   `${String(list.length)} [${JSON.stringify(list.slice(-n))}${list.length > n ? ", tail only" : ""}]`;
 
 /**
@@ -2112,7 +2483,7 @@ const tail = (list, n = 40) =>
  * its desk toasts, its stderr tail, its last footer and its RPC line census. A
  * failure that prints nothing is a failure nobody can read.
  */
-const dumpDiagnostics = () => {
+const dumpDiagnostics = (): void => {
   for (const { base, label } of report.hubs) {
     log(`diag hub ${label}: ${tail(logLines(base), 6)}`);
   }
@@ -2145,7 +2516,7 @@ const dumpDiagnostics = () => {
  * Both outcomes end this process by name — `exit 1` on a failure, `exit 0` on the
  * PASS line — so the driver never sits on an open handle waiting to be killed.
  */
-const main = async () => {
+const main = async (): Promise<void> => {
   const startedAt = Date.now();
   runStartedAt = startedAt;
   // The log opens fresh: `.e2e-latest.log` always holds the newest run, and it holds
@@ -2174,11 +2545,13 @@ const main = async () => {
   await sweepStaleHubs();
   await sleep(500);
   const survivors = started.filter(
-    ({ proc }) => proc.exitCode === null && proc.exitSignal === null,
+    ({ proc }) => proc.exitCode === null && proc.signalCode === null,
   );
   const alive = survivors.filter(({ proc }) => {
+    const pid = proc.pid;
+    if (pid === undefined) return false;
     try {
-      process.kill(proc.pid, 0);
+      process.kill(pid, 0);
       return true;
     } catch {
       return false;
@@ -2187,7 +2560,7 @@ const main = async () => {
   log(`cleanup: ${String(started.length)} processes started, ${String(alive.length)} still alive`);
   for (const { proc, label } of survivors) {
     log(
-      `cleanup: ${label} pid ${String(proc.pid)} state ${JSON.stringify([proc.exitCode, proc.exitSignal])}`,
+      `cleanup: ${label} pid ${String(proc.pid)} state ${JSON.stringify([proc.exitCode, proc.signalCode])}`,
     );
   }
   if (failure !== null) {
@@ -2225,7 +2598,7 @@ main().catch((error) => {
 
 // A `timeout` kill is an exit path too : a SIGTERM landing mid-run tears the
 // tree down here, so a run that ran out of wall clock never leaves a child alive.
-for (const signal of ["SIGINT", "SIGTERM"]) {
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     err(`run aborted by ${signal} after ${String(passed)} assertions`);
     poller.stop = true;

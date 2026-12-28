@@ -7,6 +7,7 @@ import {
   SETTINGS_KEY,
   settingsFilePath,
   type ConfigFs,
+  type ModelSourcePaths,
 } from "./config.ts";
 
 /** A complete, valid namespace. Values are not the ones this machine uses. */
@@ -19,20 +20,47 @@ const NAMESPACE = {
   probeTimeoutMs: 250,
 };
 
+const REQUIRED_KEYS = ["model", "outputCap", "timeoutMs", "probeTimeoutMs"];
+
+/** The namespace without the optional probe fields. */
+const WITHOUT_PROBE = {
+  model: "other/model",
+  outputCap: 1234,
+  timeoutMs: 300000,
+  probeTimeoutMs: 250,
+};
+
+const PATHS: ModelSourcePaths = { settings: "/cfg/settings.json", models: "/cfg/models.json" };
+
+/** models.json carrying the facts for the fixtures' providers. */
+const MODELS = {
+  providers: {
+    other: { baseUrl: "http://other-box.local:4321/v1" },
+    "default-provider": { baseUrl: "https://default-box.invalid/v1" },
+  },
+};
+
+const DEFAULTS = { defaultProvider: "default-provider", defaultModel: "worker-1" };
+
 /** An effective settings object carrying the subagent namespace. */
-const settingsWith = (value: unknown) => ({ [SETTINGS_KEY]: value });
+const settingsWith = (value: unknown, extra: Record<string, unknown> = {}) => ({
+  [SETTINGS_KEY]: value,
+  ...extra,
+});
+
+const read = (namespace: unknown, extra: Record<string, unknown> = {}) =>
+  readConfig(settingsWith(namespace, extra), MODELS, PATHS);
 
 const isConfigError = (key: string) => (error: unknown) =>
   error instanceof ConfigError && error.key === key;
 
-test("a fully specified namespace is read field by field", () => {
-  assert.deepEqual(readConfig(settingsWith(NAMESPACE)), NAMESPACE);
-});
+// ---------------------------------------------------------------------------
+// Failures and boundaries
 
 test("no settings object is an error, not a set of defaults", () => {
   for (const bad of [undefined, null, "text", 42]) {
     assert.throws(
-      () => readConfig(bad),
+      () => readConfig(bad, MODELS, PATHS),
       (error: unknown) => error instanceof ConfigError && error.key === SETTINGS_KEY,
       `${JSON.stringify(bad)} must be rejected`,
     );
@@ -41,27 +69,23 @@ test("no settings object is an error, not a set of defaults", () => {
 
 test("an absent namespace is an error, not a set of defaults", () => {
   assert.throws(
-    () => readConfig({ defaultModel: "x" }),
+    () => readConfig({ defaultModel: "x" }, MODELS, PATHS),
     (error: unknown) => error instanceof ConfigError && error.key === SETTINGS_KEY,
   );
 });
 
-test("every key is required", () => {
-  for (const key of Object.keys(NAMESPACE)) {
+test("every required key is required", () => {
+  for (const key of REQUIRED_KEYS) {
     const partial: Record<string, unknown> = { ...NAMESPACE };
     delete partial[key];
-    assert.throws(
-      () => readConfig(settingsWith(partial)),
-      isConfigError(key),
-      `${key} must be required`,
-    );
+    assert.throws(() => read(partial), isConfigError(key), `${key} must be required`);
   }
 });
 
 test("the namespace must be an object", () => {
   for (const bad of ["text", 42, true, [] as unknown]) {
     assert.throws(
-      () => readConfig(settingsWith(bad)),
+      () => read(bad),
       (error: unknown) => error instanceof ConfigError && error.key === SETTINGS_KEY,
       `${JSON.stringify(bad)} must be rejected`,
     );
@@ -69,25 +93,51 @@ test("the namespace must be an object", () => {
 });
 
 test("an unknown setting fails loudly instead of being ignored", () => {
-  assert.throws(
-    () => readConfig(settingsWith({ ...NAMESPACE, probePost: 8080 })),
-    isConfigError("probePost"),
-  );
+  assert.throws(() => read({ ...NAMESPACE, probePost: 8080 }), isConfigError("probePost"));
 });
 
 test("the model must be a non-empty string", () => {
+  assert.throws(() => read({ ...NAMESPACE, model: "" }), isConfigError("model"));
+  assert.throws(() => read({ ...NAMESPACE, model: "   " }), isConfigError("model"));
+  assert.throws(() => read({ ...NAMESPACE, model: 7 }), isConfigError("model"));
+  assert.equal(read({ ...NAMESPACE, model: " other/model " }).model, "other/model");
+});
+
+test("the model must be default or provider/model", () => {
+  for (const bad of ["other", "/model", "other/", "other/   "]) {
+    assert.throws(() => read({ ...NAMESPACE, model: bad }), isConfigError("model"), bad);
+  }
+});
+
+test("model: default requires pi's defaultProvider and defaultModel", () => {
   assert.throws(
-    () => readConfig(settingsWith({ ...NAMESPACE, model: "" })),
-    isConfigError("model"),
+    () => read({ ...NAMESPACE, model: "default" }, { defaultModel: "worker-1" }),
+    isConfigError("defaultProvider"),
   );
   assert.throws(
-    () => readConfig(settingsWith({ ...NAMESPACE, model: "   " })),
-    isConfigError("model"),
+    () => read({ ...NAMESPACE, model: "default" }, { defaultProvider: "default-provider" }),
+    isConfigError("defaultModel"),
   );
-  assert.throws(() => readConfig(settingsWith({ ...NAMESPACE, model: 7 })), isConfigError("model"));
-  assert.equal(
-    readConfig(settingsWith({ ...NAMESPACE, model: " other/model " })).model,
-    "other/model",
+});
+
+test("a provider missing from models.json fails loudly naming the file", () => {
+  assert.throws(
+    () => read({ ...NAMESPACE, model: "ghost/model" }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === PATHS.models &&
+      /has no baseUrl for provider "ghost"/.test(error.message),
+  );
+});
+
+test("a provider baseUrl that is not http(s) fails loudly naming the file", () => {
+  const models = { providers: { other: { baseUrl: "not a url" } } };
+  assert.throws(
+    () => readConfig(settingsWith(NAMESPACE), models, PATHS),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === PATHS.models &&
+      /is not an http or https URL/.test(error.message),
   );
 });
 
@@ -103,28 +153,22 @@ test("integer settings reject floats, strings, and out-of-range values", () => {
   ];
   for (const [key, value] of cases) {
     assert.throws(
-      () => readConfig(settingsWith({ ...NAMESPACE, [key]: value })),
+      () => read({ ...NAMESPACE, [key]: value }),
       isConfigError(key),
       `${key}=${String(value)} must be rejected`,
     );
   }
-  assert.equal(readConfig(settingsWith({ ...NAMESPACE, probePort: 65535 })).probePort, 65535);
+  assert.equal(read({ ...NAMESPACE, probePort: 65535 }).probePort, 65535);
 });
 
 test("a zero deadline stays legal because it disables the timeout", () => {
-  assert.equal(readConfig(settingsWith({ ...NAMESPACE, timeoutMs: 0 })).timeoutMs, 0);
-  assert.throws(
-    () => readConfig(settingsWith({ ...NAMESPACE, timeoutMs: -1 })),
-    isConfigError("timeoutMs"),
-  );
+  assert.equal(read({ ...NAMESPACE, timeoutMs: 0 }).timeoutMs, 0);
+  assert.throws(() => read({ ...NAMESPACE, timeoutMs: -1 }), isConfigError("timeoutMs"));
 });
 
 test("an empty probe host stays legal because it disables the probe", () => {
-  assert.equal(readConfig(settingsWith({ ...NAMESPACE, probeHost: "" })).probeHost, "");
-  assert.throws(
-    () => readConfig(settingsWith({ ...NAMESPACE, probeHost: 8080 })),
-    isConfigError("probeHost"),
-  );
+  assert.equal(read({ ...NAMESPACE, probeHost: "" }).probeHost, "");
+  assert.throws(() => read({ ...NAMESPACE, probeHost: 8080 }), isConfigError("probeHost"));
 });
 
 test("ConfigError names the key it was given, and carries no path for settings", () => {
@@ -134,6 +178,36 @@ test("ConfigError names the key it was given, and carries no path for settings",
   assert.equal(withKey.path, undefined);
   assert.equal(new ConfigError("boom").key, undefined);
 });
+
+// ---------------------------------------------------------------------------
+// Resolution
+
+test("a fully specified namespace is read field by field", () => {
+  assert.deepEqual(read(NAMESPACE), NAMESPACE);
+});
+
+test("model: default inherits pi's default model and derives the probe target", () => {
+  const config = read({ ...WITHOUT_PROBE, model: "default" }, DEFAULTS);
+  assert.equal(config.model, "default-provider/worker-1");
+  assert.equal(config.probeHost, "default-box.invalid");
+  assert.equal(config.probePort, 443);
+});
+
+test("an explicit provider/model derives the probe target from its baseUrl", () => {
+  const config = read(WITHOUT_PROBE);
+  assert.equal(config.model, "other/model");
+  assert.equal(config.probeHost, "other-box.local");
+  assert.equal(config.probePort, 4321);
+});
+
+test("explicit probe values win over the derived target", () => {
+  const config = read({ ...NAMESPACE, probeHost: "probe.test", probePort: 9000 });
+  assert.equal(config.probeHost, "probe.test");
+  assert.equal(config.probePort, 9000);
+});
+
+// ---------------------------------------------------------------------------
+// Loading
 
 const fakeFs = (files: Record<string, string>): ConfigFs => ({
   readFileSync: (path: string) => {
@@ -148,19 +222,45 @@ test("settingsFilePath honors PI_CODING_AGENT_DIR and defaults to the agent dir"
   assert.ok(settingsFilePath({}).endsWith("/.pi/agent/settings.json"));
 });
 
-test("loadConfig reads the namespace out of the settings file", () => {
+test("loadConfig reads the namespace and models out of the agent dir", () => {
   const path = "/cfg/settings.json";
-  const text = JSON.stringify({ theme: "x", [SETTINGS_KEY]: NAMESPACE });
-  assert.deepEqual(loadConfig(path, fakeFs({ [path]: text })), NAMESPACE);
+  const files = {
+    [path]: JSON.stringify({ theme: "x", [SETTINGS_KEY]: NAMESPACE }),
+    "/cfg/models.json": JSON.stringify(MODELS),
+  };
+  assert.deepEqual(loadConfig(path, fakeFs(files)), NAMESPACE);
 });
 
 test("loadConfig names the file when it cannot be read", () => {
   assert.throws(() => loadConfig("/nope/settings.json", fakeFs({})), /cannot read \/nope/);
+  assert.throws(
+    () =>
+      loadConfig(
+        "/cfg/settings.json",
+        fakeFs({ "/cfg/settings.json": JSON.stringify({ [SETTINGS_KEY]: NAMESPACE }) }),
+      ),
+    /cannot read \/cfg\/models\.json/,
+  );
 });
 
-test("loadConfig refuses a settings file that is not JSON", () => {
+test("loadConfig refuses a settings or models file that is not a JSON object", () => {
   assert.throws(
-    () => loadConfig("/cfg/settings.json", fakeFs({ "/cfg/settings.json": "{" })),
+    () =>
+      loadConfig(
+        "/cfg/settings.json",
+        fakeFs({ "/cfg/settings.json": "{", "/cfg/models.json": "{}" }),
+      ),
     /is not valid JSON/,
+  );
+  assert.throws(
+    () =>
+      loadConfig(
+        "/cfg/settings.json",
+        fakeFs({
+          "/cfg/settings.json": JSON.stringify({ [SETTINGS_KEY]: NAMESPACE }),
+          "/cfg/models.json": "[]",
+        }),
+      ),
+    /must contain a JSON object/,
   );
 });

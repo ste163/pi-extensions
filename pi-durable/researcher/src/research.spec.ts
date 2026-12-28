@@ -275,7 +275,7 @@ async function runPhase(
         if (token === FindingsDoc) return findings;
         if (token === UsageDoc)
           return {
-            models: { "steambox/swift-1.5-iq3_xxs": { input: 10, output: 5 } },
+            models: { "test-provider/test-model": { input: 10, output: 5 } },
             tools: {},
           };
         return undefined;

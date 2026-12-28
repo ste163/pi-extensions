@@ -84,22 +84,22 @@ test("makeProbe reports ok for a live endpoint", async () => {
     return { destroy() {} };
   };
 
-  const result = await makeProbe(connect)("steamdeck.local", 8080, 40);
+  const result = await makeProbe(connect)("model-host.invalid", 8080, 40);
 
   assert.equal(result.ok, true);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], { host: "steamdeck.local", port: 8080, timeoutMs: 40 });
+  assert.deepEqual(calls[0], { host: "model-host.invalid", port: 8080, timeoutMs: 40 });
 });
 
 test("makeProbe reports the failure text of a refused connection", async () => {
-  const result = await makeProbe(connectRefused)("steamdeck.local", 8080, 40);
+  const result = await makeProbe(connectRefused)("model-host.invalid", 8080, 40);
 
   assert.equal(result.ok, false);
   assert.equal(result.error, "connect ECONNREFUSED");
 });
 
 test("makeProbe reports the failure text of a timed-out connection", async () => {
-  const result = await makeProbe(connectTimeout)("steamdeck.local", 8080, 40);
+  const result = await makeProbe(connectTimeout)("model-host.invalid", 8080, 40);
 
   assert.equal(result.ok, false);
   assert.equal(result.error, "probe timeout");
@@ -112,16 +112,16 @@ test("makeProbe defaults to the real TCP connector", () => {
 test("makeDefaultDeps carries the config and the given cwd", () => {
   const deps = makeDefaultDeps(
     {
-      model: "steambox/swift-1.5-iq3_xxs",
+      model: "test-provider/test-model",
       outputCap: 50 * 1024,
       timeoutMs: 600000,
-      probeHost: "steamdeck.local",
+      probeHost: "model-host.invalid",
       probePort: 11434,
       probeTimeoutMs: 5000,
     },
     "/work/one",
   );
-  assert.equal(deps.config.model, "steambox/swift-1.5-iq3_xxs");
+  assert.equal(deps.config.model, "test-provider/test-model");
   assert.equal(deps.config.probePort, 11434);
   assert.ok(deps.workerPromptPath.endsWith("worker.md"));
   assert.equal(deps.cwd, "/work/one");

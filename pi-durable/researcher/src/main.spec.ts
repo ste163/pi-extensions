@@ -16,6 +16,7 @@ import {
   type Schedule,
 } from "./main.ts";
 import type { ResearcherConfig } from "./config.ts";
+import type { ResolvedModel } from "./model-source.ts";
 import { durableDirPath, researchDbPath } from "./harness.ts";
 import { JobsDoc, ResearchJob } from "./research.ts";
 import { researchLog } from "./research.ts";
@@ -25,17 +26,23 @@ const HOME = "/home/x";
 
 /** Config values deliberately unlike a real machine's, so threading is visible. */
 const CONFIG: ResearcherConfig = {
-  baseUrl: "http://box.test:8080/v1",
-  providerId: "box",
-  modelId: "worker-1",
-  modelContextWindow: 65536,
-  modelMaxTokens: 4096,
+  model: "box/worker-1",
   ollamaBaseUrl: "http://ollama.test:11434",
   reserveTokens: 13107,
   keepRecentTokens: 5000,
   backgroundTokens: 16384,
   maxResults: 7,
   pumpMs: 2500,
+};
+
+/** The resolved model facts model-source.ts would hand over. */
+const MODEL: ResolvedModel = {
+  provider: "box",
+  modelId: "worker-1",
+  baseUrl: "http://box.test:8080/v1",
+  contextWindow: 65536,
+  maxTokens: 4096,
+  reasoning: true,
 };
 
 // ---------------------------------------------------------------------------
@@ -75,7 +82,7 @@ test("defaultFs exposes the real fs functions", () => {
 
 test("productionDeps exposes this process's pid and liveness", () => {
   const fs = fakeFs();
-  const deps = productionDeps(HOME, fs, fakeFetch(), CONFIG);
+  const deps = productionDeps(HOME, fs, fakeFetch(), CONFIG, MODEL);
   assert.equal(deps.proc.pid, process.pid);
   assert.equal(deps.proc.isAlive(process.pid), true);
   assert.equal(deps.proc.isAlive(999999999), false);
@@ -87,7 +94,7 @@ test("pidIsAlive reports a pid that does not exist as dead", () => {
 
 test("productionDeps mkdir writes the durable dir", () => {
   const fs = fakeFs();
-  const deps = productionDeps(HOME, fs, fakeFetch(), CONFIG);
+  const deps = productionDeps(HOME, fs, fakeFetch(), CONFIG, MODEL);
   deps.dirs.mkdir(durableDirPath(HOME));
   assert.deepEqual(fs.mkdirs, [durableDirPath(HOME)]);
 });
@@ -125,6 +132,7 @@ test("buildProductionHarness opens storage and delegates to the harness factory"
   const storage = {} as never;
   const harness = await buildProductionHarness(web, "/db.sqlite", {
     config: CONFIG,
+    model: MODEL,
     openStorage: async (dbPath) => {
       opened.push(dbPath);
       return storage;
@@ -133,6 +141,8 @@ test("buildProductionHarness opens storage and delegates to the harness factory"
     openHarnessFn: async (deps) => {
       assert.equal(deps.storage, storage);
       assert.equal(deps.web, web);
+      assert.equal(deps.config, CONFIG);
+      assert.equal(deps.model, MODEL);
       assert.equal(deps.opener, fakeOpener);
       return { marker: "harness" } as unknown as Harness;
     },
@@ -215,6 +225,7 @@ function buildRunDeps(
     dirs: { mkdir: () => {} },
     homeDir: HOME,
     config: CONFIG,
+    model: MODEL,
     fetchFn: fakeFetch(),
     web: { search: async () => [], fetchPage: async () => ({ title: "", content: "" }) },
     buildHarness: async () => {

@@ -18,6 +18,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { workerModelRef, type ResearcherConfig } from "./config.ts";
+import type { ResolvedModel } from "./model-source.ts";
 import {
   durableDirPath,
   pidFilePath,
@@ -45,6 +46,7 @@ export interface MkdirDeps {
 
 export interface ProductionHarnessDeps {
   config: ResearcherConfig;
+  model: ResolvedModel;
   openStorage(dbPath: string): Promise<Storage>;
   /** Passed through to openHarness; production wires Harness.open (see entry.ts). */
   opener: HarnessOpener;
@@ -56,6 +58,7 @@ export type MainDepsBase = {
   dirs: MkdirDeps;
   homeDir: string;
   config: ResearcherConfig;
+  model: ResolvedModel;
   fetchFn: FetchLike;
   web?: WebApi;
   buildServer?: () => McpServer;
@@ -77,14 +80,20 @@ export function createResearchServer(): McpServer {
   return new McpServer({ name: "researcher", version: "0.1.0" }, { capabilities: { logging: {} } });
 }
 
-/** Opens the production harness: SQLite storage + steambox models + registry. */
+/** Opens the production harness: SQLite storage + the resolved worker model + registry. */
 export async function buildProductionHarness(
   web: WebApi,
   dbPath: string,
   deps: ProductionHarnessDeps,
 ): Promise<Harness> {
   const storage = await deps.openStorage(dbPath);
-  return deps.openHarnessFn({ storage, web, config: deps.config, opener: deps.opener });
+  return deps.openHarnessFn({
+    storage,
+    web,
+    config: deps.config,
+    model: deps.model,
+    opener: deps.opener,
+  });
 }
 
 /** setInterval, unref'd so the queue driver never keeps the process alive. */
@@ -104,7 +113,7 @@ export async function run(deps: MainDeps): Promise<void> {
       maxResults: deps.config.maxResults,
     });
   const harness = await deps.buildHarness(web, researchDbPath(deps.homeDir));
-  const model = workerModelRef(deps.config);
+  const model = workerModelRef(deps.model);
   // No auto-resume of frozen jobs: a job interrupted by process death stays at
   // its checkpoint until pi's LLM calls research_resume. The queue driver only
   // ever arms the head of the FIFO.
@@ -193,10 +202,12 @@ export function productionDeps(
   fs: MainFs,
   fetchFn: FetchLike,
   config: ResearcherConfig,
+  model: ResolvedModel,
 ): MainDepsBase {
   return {
     homeDir,
     config,
+    model,
     fetchFn,
     proc: { pid: process.pid, isAlive: pidIsAlive },
     dirs: {

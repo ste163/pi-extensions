@@ -4,6 +4,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { join } from "node:path";
 import type { ResearcherConfig } from "./config.ts";
+import type { ResolvedModel } from "./model-source.ts";
 import {
   buildRegistry,
   compactionSettings,
@@ -21,17 +22,23 @@ import type { WebApi } from "./web.ts";
 
 /** Values are deliberately unlike any real machine's, so threading is visible. */
 const CONFIG: ResearcherConfig = {
-  baseUrl: "http://box.test:8080/v1",
-  providerId: "box",
-  modelId: "worker-1",
-  modelContextWindow: 65536,
-  modelMaxTokens: 4096,
+  model: "box/worker-1",
   ollamaBaseUrl: "http://ollama.test:11434",
   reserveTokens: 13107,
   keepRecentTokens: 5000,
   backgroundTokens: 16384,
   maxResults: 7,
   pumpMs: 2500,
+};
+
+/** The resolved model facts model-source.ts would hand over. */
+const MODEL: ResolvedModel = {
+  provider: "box",
+  modelId: "worker-1",
+  baseUrl: "http://box.test:8080/v1",
+  contextWindow: 65536,
+  maxTokens: 4096,
+  reasoning: true,
 };
 
 const fakeWeb: WebApi = {
@@ -41,8 +48,8 @@ const fakeWeb: WebApi = {
 
 const fakeStorage = {} as unknown as Storage;
 
-test("modelDefinition carries the configured model catalog fields", () => {
-  const model = modelDefinition(CONFIG);
+test("modelDefinition carries the resolved model catalog fields", () => {
+  const model = modelDefinition(MODEL);
   assert.equal(model.id, "worker-1");
   assert.equal(model.provider, "box");
   assert.equal(model.api, "openai-completions");
@@ -54,12 +61,13 @@ test("modelDefinition carries the configured model catalog fields", () => {
   assert.equal(model.cost.input, 0);
 });
 
-test("modelDefinition honors a custom baseUrl", () => {
-  assert.equal(modelDefinition(CONFIG, "http://other:1/v1").baseUrl, "http://other:1/v1");
+test("modelDefinition honors a custom baseUrl and a non-reasoning model", () => {
+  assert.equal(modelDefinition(MODEL, "http://other:1/v1").baseUrl, "http://other:1/v1");
+  assert.equal(modelDefinition({ ...MODEL, reasoning: false }).reasoning, false);
 });
 
-test("modelProvider exposes the configured worker model", () => {
-  const provider = modelProvider(CONFIG);
+test("modelProvider exposes the resolved worker model", () => {
+  const provider = modelProvider(MODEL);
   assert.equal(provider.id, "box");
   assert.equal(provider.baseUrl, "http://box.test:8080/v1");
   const models = provider.getModels();
@@ -70,7 +78,7 @@ test("modelProvider exposes the configured worker model", () => {
 test("modelProvider resolves keyless auth for the local server", async () => {
   // Regression: auth resolved to {}, pi-ai reported "No API key for
   // provider", and every worker run died with model_error.
-  const provider = modelProvider(CONFIG);
+  const provider = modelProvider(MODEL);
   const resolve = provider.auth?.apiKey?.resolve;
   assert.ok(resolve !== undefined);
   const result = await resolve({
@@ -82,7 +90,7 @@ test("modelProvider resolves keyless auth for the local server", async () => {
 });
 
 test("compactionSettings mirrors pi's reserve with background start from config", () => {
-  const settings = compactionSettings(CONFIG);
+  const settings = compactionSettings(CONFIG, MODEL);
   assert.equal(settings.enabled, true);
   assert.equal(settings.reserveTokens, 13107);
   assert.equal(settings.keepRecentTokens, 5000);
@@ -92,7 +100,7 @@ test("compactionSettings mirrors pi's reserve with background start from config"
 });
 
 test("harnessSettings wraps the compaction policy", () => {
-  assert.deepEqual(harnessSettings(CONFIG).compaction, compactionSettings(CONFIG));
+  assert.deepEqual(harnessSettings(CONFIG, MODEL).compaction, compactionSettings(CONFIG, MODEL));
 });
 
 test("buildRegistry installs the research extension", () => {
@@ -123,6 +131,7 @@ test("openHarness builds models, registry, and settings and delegates to the ope
     storage: fakeStorage,
     web: fakeWeb,
     config: CONFIG,
+    model: MODEL,
     opener,
   });
 
@@ -130,7 +139,7 @@ test("openHarness builds models, registry, and settings and delegates to the ope
   assert.ok(opened !== undefined);
   assert.equal(opened.storage, fakeStorage);
   assert.equal(opened.context, BACKGROUND_CONTEXT);
-  assert.deepEqual(opened.options.settings, harnessSettings(CONFIG));
+  assert.deepEqual(opened.options.settings, harnessSettings(CONFIG, MODEL));
   assert.ok(opened.options.models !== undefined);
   assert.ok(opened.options.registry !== undefined);
 });

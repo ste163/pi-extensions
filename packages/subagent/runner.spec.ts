@@ -130,7 +130,7 @@ test("a signal that is already aborted returns before spawning", async () => {
 test("an unreachable model host fails with its address and reason", async () => {
   const deps = makeDeps(
     { probe: async () => ({ ok: false, error: "connect ECONNREFUSED" }) },
-    { probeHost: "steamdeck.local", probePort: 8081 },
+    { probeHost: "model-host.invalid", probePort: 8081 },
   );
 
   const result = await runSubagent("task", deps);
@@ -138,7 +138,7 @@ test("an unreachable model host fails with its address and reason", async () => 
   assert.equal(result.status, "failed");
   assert.equal(
     result.errorMessage,
-    "Subagent model unreachable at steamdeck.local:8081: connect ECONNREFUSED",
+    "Subagent model unreachable at model-host.invalid:8081: connect ECONNREFUSED",
   );
 });
 

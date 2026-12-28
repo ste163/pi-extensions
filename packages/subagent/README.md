@@ -42,25 +42,27 @@ this namespace.
 ```json
 {
   "subagent": {
-    "model": "steambox/swift-1.5-iq3_xxs",
+    "model": "default",
     "outputCap": 51200,
     "timeoutMs": 3600000,
-    "probeHost": "steamdeck.local",
-    "probePort": 8080,
     "probeTimeoutMs": 5000
   }
 }
 ```
 
-Every field is required. There are no defaults: an absent namespace, a
-missing key, an unknown key, a non-integer number, or a wrong type throws
-`ConfigError` naming the key, and the extension fails to load rather than
-registering `delegate` on a value nobody chose.
+The required fields are `model`, `outputCap`, `timeoutMs`, and `probeTimeoutMs`.
+There are no defaults for them: an absent namespace, a missing key, an unknown
+key, a non-integer number, or a wrong type throws `ConfigError` naming the key,
+and the extension fails to load rather than registering `delegate` on a value
+nobody chose.
 
-- `model` — `provider/model` for the subagent pi.
+- `model` — `default` inherits pi's `defaultProvider`/`defaultModel` from the
+  same settings file; `provider/model` pins one explicitly. The provider's
+  `baseUrl` is read from `models.json` beside the settings file.
 - `outputCap` — byte cap on the summary returned.
 - `timeoutMs` — per-task deadline in ms. `0` disables the deadline.
-- `probeHost` — model host probed for liveness before spawning. Empty
-  disables the probe.
-- `probePort` — model host port, 1-65535.
+- `probeHost` — optional model host probed for liveness before spawning.
+  Omitted derives the provider's `baseUrl` host; empty disables the probe.
+- `probePort` — optional model host port, 1-65535. Omitted derives the
+  provider's `baseUrl` port (80/443 when none is written).
 - `probeTimeoutMs` — probe budget in ms.

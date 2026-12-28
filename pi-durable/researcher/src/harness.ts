@@ -1,8 +1,8 @@
 /**
  * harness.ts — assembles the pi-durable Harness for the researcher.
  *
- * Model backend is the local model box (same endpoint pi's models.json
- * uses); the harness compacts the worker conversation with the same 80%
+ * Model backend is the local model box named by pi's settings and models
+ * files; the harness compacts the worker conversation with the same 80%
  * reserve pi applies, plus an earlier background start so long research runs
  * never stall on a summary.
  */
@@ -21,49 +21,53 @@ import {
 } from "@earendil-works/pi-durable";
 import { join } from "node:path";
 import type { ResearcherConfig } from "./config.ts";
+import type { ResolvedModel } from "./model-source.ts";
 import { researchExtension } from "./research.ts";
 import type { WebApi } from "./web.ts";
 
 export function modelDefinition(
-  config: ResearcherConfig,
-  baseUrl: string = config.baseUrl,
+  model: ResolvedModel,
+  baseUrl: string = model.baseUrl,
 ): Model<"openai-completions"> {
   return {
-    id: config.modelId,
+    id: model.modelId,
     name: "Worker model",
     api: "openai-completions",
-    provider: config.providerId,
+    provider: model.provider,
     baseUrl,
     input: ["text"],
-    reasoning: true,
+    reasoning: model.reasoning,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: config.modelContextWindow,
-    maxTokens: config.modelMaxTokens,
+    contextWindow: model.contextWindow,
+    maxTokens: model.maxTokens,
   };
 }
 
 export function modelProvider(
-  config: ResearcherConfig,
-  baseUrl: string = config.baseUrl,
+  model: ResolvedModel,
+  baseUrl: string = model.baseUrl,
 ): Provider<"openai-completions"> {
   return createProvider({
-    id: config.providerId,
+    id: model.provider,
     name: "Model box",
     baseUrl,
     auth: {
       apiKey: {
         name: "No key (local server)",
-        resolve: async () => ({ auth: { apiKey: "ollama" }, source: config.providerId }),
+        resolve: async () => ({ auth: { apiKey: "ollama" }, source: model.provider }),
       },
     },
-    models: [modelDefinition(config, baseUrl)],
+    models: [modelDefinition(model, baseUrl)],
     api: openAICompletionsApi(),
   });
 }
 
 /** Compaction mirror of pi's settings, keyed to the worker model. */
-export function compactionSettings(config: ResearcherConfig): CompactionSettings {
-  const key = `${config.providerId}/${config.modelId}`;
+export function compactionSettings(
+  config: ResearcherConfig,
+  model: ResolvedModel,
+): CompactionSettings {
+  const key = `${model.provider}/${model.modelId}`;
   return {
     enabled: true,
     reserveTokens: config.reserveTokens,
@@ -78,8 +82,8 @@ export function compactionSettings(config: ResearcherConfig): CompactionSettings
   };
 }
 
-export function harnessSettings(config: ResearcherConfig): HarnessSettings {
-  return { compaction: compactionSettings(config) };
+export function harnessSettings(config: ResearcherConfig, model: ResolvedModel): HarnessSettings {
+  return { compaction: compactionSettings(config, model) };
 }
 
 export function buildRegistry(web: WebApi): Registry {
@@ -99,15 +103,16 @@ export interface OpenHarnessDeps {
   storage: Storage;
   web: WebApi;
   config: ResearcherConfig;
+  model: ResolvedModel;
   opener: HarnessOpener;
 }
 
 /** Opens the harness with the given config; storage and opener are injected for tests. */
 export async function openHarness(deps: OpenHarnessDeps): Promise<Harness> {
   const models = createModels();
-  models.setProvider(modelProvider(deps.config));
+  models.setProvider(modelProvider(deps.model));
   const registry = buildRegistry(deps.web);
-  const settings = harnessSettings(deps.config);
+  const settings = harnessSettings(deps.config, deps.model);
   return deps.opener(deps.storage, { models, registry, settings }, BACKGROUND_CONTEXT);
 }
 

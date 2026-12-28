@@ -73,5 +73,8 @@ hub's own origin. Types are in `wire.ts`, guards in `api-hub/router.ts`.
 ## Development
 
 `npm run e2e:pi-to-go` runs the end-to-end gate against real `pi --mode rpc`
-harnesses. It needs the provider address and model id in `runtime/env`, and it
-keeps its scratch tree and run log under `runtime/`.
+harnesses. It resolves the provider from pi's settings and models files
+(`defaultProvider`/`defaultModel`, the provider's `baseUrl`, and the model's
+`contextWindow` and `reasoning`); `runtime/env` and the
+`PI_TO_GO_E2E_PROVIDER_*` environment variables override those values for a run
+against another box. It keeps its scratch tree and run log under `runtime/`.

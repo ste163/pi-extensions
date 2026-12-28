@@ -5,9 +5,16 @@ import type { SubagentDeps, SpawnedProcess } from "./deps.ts";
 import createExtension, { createDelegateTool, type DelegateDetails } from "./index.ts";
 import { loadConfig, type ConfigFs } from "./config.ts";
 
-/** A settings file whose contents the factory reads at load. */
+/** models.json carrying the fixture provider's facts. */
+const MODELS = {
+  providers: {
+    "test-provider": { baseUrl: "http://model-host.invalid:8080/v1" },
+  },
+};
+
+/** A settings file and a models file whose contents the factory reads at load. */
 const settingsFs = (settings: unknown): ConfigFs => ({
-  readFileSync: () => JSON.stringify(settings),
+  readFileSync: (path: string) => JSON.stringify(path.endsWith("models.json") ? MODELS : settings),
 });
 
 /** Run the factory against a synthetic settings file. */
@@ -16,10 +23,10 @@ const createExtensionWith = (pi: ExtensionAPI, namespace: unknown): void =>
 
 /** Deps config the tool tests run with; unrelated to the settings defaults. */
 const CONFIG = {
-  model: "steambox/swift-1.5-iq3_xxs",
+  model: "test-provider/test-model",
   outputCap: 50 * 1024,
   timeoutMs: 600000,
-  probeHost: "steamdeck.local",
+  probeHost: "model-host.invalid",
   probePort: 8080,
   probeTimeoutMs: 5000,
 };
@@ -65,7 +72,7 @@ function completedEvent(summary: string): string {
         cost: { total: 0 },
         totalTokens: 150,
       },
-      model: "steambox/swift-1.5-iq3_xxs",
+      model: "test-provider/test-model",
       stopReason: "end",
     },
   });
@@ -104,7 +111,7 @@ function abortedEvent(): string {
         cost: { total: 0 },
         totalTokens: 15,
       },
-      model: "steambox/swift-1.5-iq3_xxs",
+      model: "test-provider/test-model",
       stopReason: "aborted",
     },
   });

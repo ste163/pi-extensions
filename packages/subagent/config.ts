@@ -4,12 +4,22 @@
  * The settings file is read at load, not through `pi.getSettings()`: pi rejects
  * every action method until loading finishes, and a factory that throws fails
  * the load loudly. Every key is required and unknown keys are refused, so
- * there are no defaults to hide a setting nobody chose.
+ * there are no defaults to hide a setting nobody chose. The model's address is
+ * never copied here: `model: "default"` inherits pi's defaultProvider and
+ * defaultModel, and the provider's baseUrl comes from pi's models.json.
  */
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import {
+  ConfigError,
+  modelSourcePaths,
+  resolveModel,
+  type ConfigFs,
+  type ModelSourcePaths,
+} from "./model-source.ts";
+
+export { ConfigError, type ConfigFs, type ModelSourcePaths };
 
 export interface SubagentConfig {
   /** `provider/model` string passed to the subagent pi's --model flag. */
@@ -38,20 +48,7 @@ const KNOWN_KEYS: readonly string[] = [
   "probeTimeoutMs",
 ];
 
-/** A bad setting, named so the reader knows which key to fix. */
-export class ConfigError extends Error {
-  readonly key: string | undefined;
-  readonly path: string | undefined;
-
-  constructor(message: string, key?: string, path?: string) {
-    super(message);
-    this.name = "ConfigError";
-    this.key = key;
-    this.path = path;
-  }
-}
-
-function readString(source: Record<string, unknown>, key: string, allowEmpty: boolean): string {
+const readString = (source: Record<string, unknown>, key: string): string => {
   const raw = source[key];
   if (raw === undefined) {
     throw new ConfigError(`settings.json is missing ${SETTINGS_KEY}.${key}`, key);
@@ -60,18 +57,27 @@ function readString(source: Record<string, unknown>, key: string, allowEmpty: bo
     throw new ConfigError(`${SETTINGS_KEY}.${key} must be a string`, key);
   }
   const trimmed = raw.trim();
-  if (!allowEmpty && trimmed === "") {
+  if (trimmed === "") {
     throw new ConfigError(`${SETTINGS_KEY}.${key} must not be empty`, key);
   }
   return trimmed;
-}
+};
 
-function readInteger(
+const readOptionalString = (source: Record<string, unknown>, key: string): string | null => {
+  const raw = source[key];
+  if (raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new ConfigError(`${SETTINGS_KEY}.${key} must be a string`, key);
+  }
+  return raw.trim();
+};
+
+const readInteger = (
   source: Record<string, unknown>,
   key: string,
   min: number,
   max: number,
-): number {
+): number => {
   const raw = source[key];
   if (raw === undefined) {
     throw new ConfigError(`settings.json is missing ${SETTINGS_KEY}.${key}`, key);
@@ -83,10 +89,21 @@ function readInteger(
     throw new ConfigError(`${SETTINGS_KEY}.${key} must be between ${min} and ${max}`, key);
   }
   return raw;
-}
+};
+
+const readOptionalInteger = (
+  source: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number,
+): number | null => (source[key] === undefined ? null : readInteger(source, key, min, max));
 
 /** Read and validate the `subagent` namespace. Absent is an error, never a default. */
-export function readConfig(settings: unknown): SubagentConfig {
+export const readConfig = (
+  settings: unknown,
+  models: unknown,
+  paths: ModelSourcePaths,
+): SubagentConfig => {
   if (settings === null || typeof settings !== "object") {
     throw new ConfigError(`settings.json is missing the ${SETTINGS_KEY} namespace`, SETTINGS_KEY);
   }
@@ -96,36 +113,22 @@ export function readConfig(settings: unknown): SubagentConfig {
   // readNamespace before any field is used, so an unexpected shape throws
   // rather than reaching the runner.
   const namespace = (settings as Record<string, unknown>)[SETTINGS_KEY];
-  return readNamespace(namespace);
-}
+  return readNamespace(namespace, settings, models, paths);
+};
 
 /**
  * Where pi keeps its settings file. `PI_CODING_AGENT_DIR` overrides the config
  * directory (docs/environment-variables.md); the default is `~/.pi/agent`.
  */
-export function settingsFilePath(env: Record<string, string | undefined> = process.env): string {
-  const dir = env["PI_CODING_AGENT_DIR"] ?? join(homedir(), ".pi", "agent");
-  return join(dir, "settings.json");
-}
+export const settingsFilePath = (env: Record<string, string | undefined> = process.env): string =>
+  modelSourcePaths(env).settings;
 
-/** Reads the settings file; injected so specs never touch disk. */
-export interface ConfigFs {
-  readFileSync(path: string, encoding: "utf8"): string;
-}
-
+/** Reads a file; injected so specs never touch disk. */
 export const defaultConfigFs: ConfigFs = {
   readFileSync: (path: string, encoding: "utf8") => readFileSync(path, encoding),
 };
 
-/**
- * Load and validate the namespace from pi's settings file at extension load.
- * The cost, documented on purpose: only the user-level file is read, so
- * project-level overrides do not apply to this namespace.
- */
-export function loadConfig(
-  path: string = settingsFilePath(),
-  fs: ConfigFs = defaultConfigFs,
-): SubagentConfig {
+const readJson = (path: string, fs: ConfigFs): Record<string, unknown> => {
   let text: string;
   try {
     text = fs.readFileSync(path, "utf8");
@@ -140,28 +143,54 @@ export function loadConfig(
     const reason = error instanceof Error ? error.message : String(error);
     throw new ConfigError(`subagent: ${path} is not valid JSON (${reason})`, SETTINGS_KEY, path);
   }
-  return readConfig(parsed);
-}
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConfigError(`subagent: ${path} must contain a JSON object`, SETTINGS_KEY, path);
+  }
+  // SAFETY: the guard above proves a plain object, so string-keyed reads are safe.
+  return parsed as Record<string, unknown>;
+};
 
-function readNamespace(raw: unknown): SubagentConfig {
+/**
+ * Load and validate the namespace from pi's settings file at extension load.
+ * The cost, documented on purpose: only the user-level file is read, so
+ * project-level overrides do not apply to this namespace.
+ */
+export const loadConfig = (
+  path: string = settingsFilePath(),
+  fs: ConfigFs = defaultConfigFs,
+): SubagentConfig => {
+  const paths: ModelSourcePaths = { settings: path, models: join(dirname(path), "models.json") };
+  return readConfig(readJson(paths.settings, fs), readJson(paths.models, fs), paths);
+};
+
+const readNamespace = (
+  raw: unknown,
+  settings: unknown,
+  models: unknown,
+  paths: ModelSourcePaths,
+): SubagentConfig => {
   if (raw === undefined) {
     throw new ConfigError(`settings.json is missing the ${SETTINGS_KEY} namespace`, SETTINGS_KEY);
   }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ConfigError(`settings.json "${SETTINGS_KEY}" must be an object`, SETTINGS_KEY);
   }
+  // SAFETY: the guard above proves a plain object, so string-keyed reads are safe.
   const source = raw as Record<string, unknown>;
   for (const key of Object.keys(source)) {
     if (!KNOWN_KEYS.includes(key)) {
       throw new ConfigError(`unknown ${SETTINGS_KEY} setting "${key}"`, key);
     }
   }
+  const resolved = resolveModel(readString(source, "model"), settings, models, paths);
+  const probeHost = readOptionalString(source, "probeHost");
+  const probePort = readOptionalInteger(source, "probePort", 1, 65535);
   return {
-    model: readString(source, "model", false),
+    model: resolved.ref,
     outputCap: readInteger(source, "outputCap", 1, Number.MAX_SAFE_INTEGER),
     timeoutMs: readInteger(source, "timeoutMs", 0, Number.MAX_SAFE_INTEGER),
-    probeHost: readString(source, "probeHost", true),
-    probePort: readInteger(source, "probePort", 1, 65535),
+    probeHost: probeHost === null ? resolved.host : probeHost,
+    probePort: probePort === null ? resolved.port : probePort,
     probeTimeoutMs: readInteger(source, "probeTimeoutMs", 1, Number.MAX_SAFE_INTEGER),
   };
-}
+};
