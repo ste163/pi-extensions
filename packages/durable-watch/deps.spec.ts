@@ -22,6 +22,7 @@ test("a well-formed research row becomes a job row", () => {
     status: "running",
     brief: "build the thing",
     step: 2,
+    outcome: null,
   });
 });
 
@@ -76,6 +77,78 @@ test("a record without a usable job id is skipped", () => {
   assert.equal(toJobRow(validRow({ record: JSON.stringify({ input: {} }) })), undefined);
   assert.equal(toJobRow(validRow({ record: JSON.stringify({ input: { jobId: "" } }) })), undefined);
   assert.equal(toJobRow(validRow({ record: JSON.stringify({ input: { jobId: 9 } }) })), undefined);
+});
+
+const terminalRow = (outcome: unknown) =>
+  validRow({
+    record: JSON.stringify({
+      input: { jobId: "job-1", brief: "topic" },
+      state: outcome === undefined ? {} : { outcome },
+    }),
+    status: "terminal",
+  });
+
+test("a terminal row with a completed outcome reads as completed", () => {
+  assert.deepEqual(toJobRow(terminalRow({ status: "completed", result: "r" }))?.outcome, {
+    status: "completed",
+  });
+});
+
+test("failed and faulted outcomes become failed with the error message", () => {
+  assert.deepEqual(
+    toJobRow(terminalRow({ status: "failed", error: { message: "boom" } }))?.outcome,
+    {
+      status: "failed",
+      message: "boom",
+    },
+  );
+  assert.deepEqual(
+    toJobRow(terminalRow({ status: "faulted", error: { message: "threw" } }))?.outcome,
+    {
+      status: "failed",
+      message: "threw",
+    },
+  );
+  assert.deepEqual(toJobRow(terminalRow({ status: "failed" }))?.outcome, {
+    status: "failed",
+    message: "failed",
+  });
+});
+
+test("orphaned and aborted outcomes become failed with their reason", () => {
+  assert.deepEqual(
+    toJobRow(terminalRow({ status: "orphaned", reason: "definition gone" }))?.outcome,
+    {
+      status: "failed",
+      message: "definition gone",
+    },
+  );
+  assert.deepEqual(toJobRow(terminalRow({ status: "aborted" }))?.outcome, {
+    status: "failed",
+    message: "aborted",
+  });
+});
+
+test("a terminal row with a missing or unknown outcome reads as failed", () => {
+  assert.deepEqual(toJobRow(terminalRow(undefined))?.outcome, {
+    status: "failed",
+    message: "unknown outcome",
+  });
+  assert.deepEqual(toJobRow(terminalRow({ status: "weird" }))?.outcome, {
+    status: "failed",
+    message: "unknown outcome: weird",
+  });
+});
+
+test("a live row ignores any outcome it carries", () => {
+  const row = validRow({
+    record: JSON.stringify({
+      input: { jobId: "job-1", brief: "topic" },
+      state: { outcome: { status: "completed" } },
+    }),
+    status: "running",
+  });
+  assert.equal(toJobRow(row)?.outcome, null);
 });
 
 /**
@@ -143,8 +216,14 @@ test("the query maps rows and keeps only the usable ones", () => {
   const rows = makeQueryJobs(() => db)("/db/research.sqlite", "research.job");
 
   assert.deepEqual(rows, [
-    { jobId: "a", status: "running", brief: "one", step: 1 },
-    { jobId: "b", status: "terminal", brief: "two", step: 3 },
+    { jobId: "a", status: "running", brief: "one", step: 1, outcome: null },
+    {
+      jobId: "b",
+      status: "terminal",
+      brief: "two",
+      step: 3,
+      outcome: { status: "failed", message: "unknown outcome" },
+    },
   ]);
 });
 

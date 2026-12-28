@@ -10,7 +10,7 @@ import {
   durableWatchExtension,
   isSubmitResult,
 } from "./index.ts";
-import type { JobRow } from "./deps.ts";
+import type { JobOutcome, JobRow } from "./deps.ts";
 
 type Factory = ReturnType<typeof durableWatchExtension>;
 type Pi = Parameters<Factory>[0];
@@ -120,11 +120,18 @@ const rowDeps = (
   },
 });
 
-const row = (jobId: string, status: string, brief: string, step: number): JobRow => ({
+const row = (
+  jobId: string,
+  status: string,
+  brief: string,
+  step: number,
+  outcome: JobOutcome | null = status === "terminal" ? { status: "completed" } : null,
+): JobRow => ({
   jobId,
   status,
   brief,
   step,
+  outcome,
 });
 
 /** Start the extension and drive its first poll. */
@@ -182,37 +189,57 @@ test("fake pi exposes a void sendMessage", () => {
 });
 
 test("footer part counts running jobs with the newest step", () => {
-  const counts: AgentCounts[] = [{ label: "research", running: 2, newestStep: 7, done: 0 }];
+  const counts: AgentCounts[] = [
+    { label: "research", running: 2, newestStep: 7, completed: 0, failed: 0 },
+  ];
   const parts = buildFooterParts(counts, identityTheme);
   assert.deepEqual(parts, [" research: 2 running (step 7)"]);
 });
 
 test("footer part counts finished jobs", () => {
   const parts = buildFooterParts(
-    [{ label: "research", running: 0, newestStep: 0, done: 1 }],
+    [{ label: "research", running: 0, newestStep: 0, completed: 1, failed: 0 }],
     identityTheme,
   );
   assert.deepEqual(parts, [" research: 1 done"]);
 });
 
+test("footer part counts failed jobs in the error color", () => {
+  const colors: { color: ThemeColor; text: string }[] = [];
+  const theme: FooterTheme = {
+    fg: (color, text) => {
+      colors.push({ color, text });
+      return text;
+    },
+  };
+  const parts = buildFooterParts(
+    [{ label: "research", running: 0, newestStep: 0, completed: 1, failed: 2 }],
+    theme,
+  );
+  assert.deepEqual(parts, [" research: 1 done", " research: 2 failed"]);
+  assert.ok(colors.some((call) => call.color === "error" && call.text === "2 failed"));
+  assert.ok(colors.some((call) => call.color === "dim" && call.text === "1 done"));
+});
+
 test("footer reports one row per count: running first, then finished", () => {
   const parts = buildFooterParts(
     [
-      { label: "research", running: 1, newestStep: 4, done: 0 },
-      { label: "research", running: 2, newestStep: 9, done: 1 },
+      { label: "research", running: 1, newestStep: 4, completed: 1, failed: 0 },
+      { label: "research", running: 2, newestStep: 9, completed: 0, failed: 1 },
     ],
     identityTheme,
   );
   assert.deepEqual(parts, [
     " research: 1 running (step 4)",
-    " research: 2 running (step 9)",
     " research: 1 done",
+    " research: 2 running (step 9)",
+    " research: 1 failed",
   ]);
 });
 
 test("footer is empty with no running and no finished jobs", () => {
   const parts = buildFooterParts(
-    [{ label: "research", running: 0, newestStep: 0, done: 0 }],
+    [{ label: "research", running: 0, newestStep: 0, completed: 0, failed: 0 }],
     identityTheme,
   );
   assert.deepEqual(parts, []);
@@ -353,12 +380,42 @@ test("a submit result with no job id claims nothing", async () => {
   assert.deepEqual(pi.sent, []);
 });
 
-test("a broken agent database is skipped and the session hears nothing", async () => {
+test("a failed owned job hands over the error inline and skips the report tool", async () => {
   const pi = createFakePi();
-  const deps = rowDeps(
-    { [RESEARCH_KIND]: [row(JOB, "running", "topic", 1)] },
-    { throwOn: RESEARCH_KIND },
+  const deps = rowDeps({
+    [RESEARCH_KIND]: [
+      row(JOB, "terminal", "Qwen4 speed", 4, {
+        status: "failed",
+        message: "pass 1 failed: model_error",
+      }),
+    ],
+  });
+  await start(deps, pi);
+  await pi.handlers.tool_result?.(
+    {
+      toolName: "research_submit",
+      isError: false,
+      content: [{ type: "text", text: `job ${JOB} accepted` }],
+    } as never,
+    createCtx(pi) as never,
   );
+  await settle();
+
+  assert.equal(pi.sent.length, 1);
+  const text = pi.sent[0]?.content ?? "";
+  assert.ok(text.includes("failed"));
+  assert.ok(text.includes("pass 1 failed: model_error"));
+  assert.ok(text.includes("research_status"));
+  assert.ok(!text.includes("research_report"));
+  assert.equal(pi.sentOptions[0]?.triggerTurn, true);
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 failed");
+});
+
+test("an aborted job reads as failed, not done", async () => {
+  const pi = createFakePi();
+  const deps = rowDeps({
+    [RESEARCH_KIND]: [row(JOB, "terminal", "topic", 1, { status: "failed", message: "aborted" })],
+  });
   await start(deps, pi);
   await pi.handlers.tool_result?.(
     {
@@ -369,8 +426,89 @@ test("a broken agent database is skipped and the session hears nothing", async (
     createCtx(pi) as never,
   );
   await settle();
-  assert.deepEqual(pi.sent, []);
+
+  assert.ok((pi.sent[0]?.content ?? "").includes("aborted"));
+  assert.ok(!(pi.sent[0]?.content ?? "").includes("research_report"));
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 failed");
+});
+
+test("a terminal row without an outcome still reads as failed", async () => {
+  const pi = createFakePi();
+  const deps = rowDeps({ [RESEARCH_KIND]: [row(JOB, "terminal", "topic", 1, null)] });
+  await start(deps, pi);
+  await pi.handlers.tool_result?.(
+    {
+      toolName: "research_submit",
+      isError: false,
+      content: [{ type: "text", text: JOB }],
+    } as never,
+    createCtx(pi) as never,
+  );
+  await settle();
+
+  assert.ok((pi.sent[0]?.content ?? "").includes("unknown outcome"));
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 failed");
+});
+
+test("finished counts persist in the footer for the session", async () => {
+  const pi = createFakePi();
+  const deps = rowDeps({
+    [RESEARCH_KIND]: [
+      row(JOB, "terminal", "one", 1, { status: "completed" }),
+      row(OTHER_JOB, "terminal", "two", 2, { status: "failed", message: "boom" }),
+    ],
+  });
+  await start(deps, pi);
+  const submit = async (jobId: string): Promise<void> => {
+    await pi.handlers.tool_result?.(
+      {
+        toolName: "research_submit",
+        isError: false,
+        content: [{ type: "text", text: jobId }],
+      } as never,
+      createCtx(pi) as never,
+    );
+    await settle();
+  };
+  await submit(JOB);
+  await submit(OTHER_JOB);
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 done   research: 1 failed");
+
+  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
+  await settle();
+  assert.equal(pi.sent.length, 2);
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 done   research: 1 failed");
+});
+
+test("a broken agent database alerts once and shows a footer error until it reads again", async () => {
+  const pi = createFakePi();
+  let failing = true;
+  const deps: DurableWatchDeps = {
+    queryJobs: async () => {
+      if (failing) throw new Error("locked db");
+      return [];
+    },
+    makeInterval: () => () => undefined,
+  };
+  await start(deps, pi);
+
+  assert.equal(pi.sent.length, 1);
+  assert.ok((pi.sent[0]?.content ?? "").includes("cannot read the research database: locked db"));
+  assert.ok((pi.statusCalls.at(-1)?.text ?? "").includes("research: watch error"));
+
+  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
+  await settle();
+  assert.equal(pi.sent.length, 1);
+
+  failing = false;
+  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
+  await settle();
   assert.equal(pi.statusCalls.at(-1)?.text, undefined);
+
+  failing = true;
+  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
+  await settle();
+  assert.equal(pi.sent.length, 2);
 });
 
 test("the poll timer is cancelled at shutdown", async () => {

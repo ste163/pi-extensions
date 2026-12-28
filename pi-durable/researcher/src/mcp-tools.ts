@@ -126,14 +126,25 @@ export function summarizeReport(
     : `${full.slice(0, maxChars).trimEnd()}\n\n(truncated; full report: ${path})`;
 }
 
-/** Outcome text for a terminal/completing task in research_resume. */
+/** Outcome text for a terminal/completing task in research_status and research_resume. */
 export function describeTerminalOutcome(
-  outcome: { status: string; error?: { message?: string } } | undefined,
+  outcome: { status: string; error?: { message?: string }; reason?: string } | undefined,
 ): string {
-  if (outcome?.status === "failed") return `failed: ${outcome.error?.message ?? "unknown error"}`;
-  if (outcome?.status === "aborted") return "aborted";
-  if (outcome?.status === "completed") return "completed";
-  return "settling";
+  if (outcome === undefined) return "settling";
+  switch (outcome.status) {
+    case "failed":
+      return `failed: ${outcome.error?.message ?? "unknown error"}`;
+    case "faulted":
+      return `failed: ${outcome.error?.message ?? "faulted"}`;
+    case "orphaned":
+      return `failed: ${outcome.reason ?? "orphaned"}`;
+    case "aborted":
+      return "aborted";
+    case "completed":
+      return "completed";
+    default:
+      return "settling";
+  }
 }
 
 function toolText(text: string) {
@@ -148,7 +159,7 @@ async function jobTaskState(
   | {
       status: string;
       checkpoint?: { phase?: string; pass?: number };
-      outcome?: { status: string; error?: { message?: string } };
+      outcome?: { status: string; error?: { message?: string }; reason?: string };
     }
   | undefined
 > {
@@ -162,7 +173,7 @@ async function jobTaskState(
     | {
         status: string;
         checkpoint?: { phase?: string; pass?: number };
-        outcome?: { status: string; error?: { message?: string } };
+        outcome?: { status: string; error?: { message?: string }; reason?: string };
       }
     | undefined;
 }
@@ -288,10 +299,8 @@ export function registerResearchTools(server: McpServer, deps: McpToolsDeps): vo
       // Terminal states have an outcome, not a checkpoint; surface failures.
       let phase: string;
       if (state?.status === "terminal") {
-        phase =
-          state.outcome?.status === "failed"
-            ? `failed: ${state.outcome.error?.message ?? "unknown error"}`
-            : "done";
+        const detail = describeTerminalOutcome(state.outcome);
+        phase = detail === "completed" ? "done" : detail;
       } else {
         phase = describePhase(
           state?.status ?? "unknown",
@@ -323,6 +332,15 @@ export function registerResearchTools(server: McpServer, deps: McpToolsDeps): vo
       const entry = jobs?.jobs[jobId];
       if (entry === undefined) {
         return toolText(`No research job with id ${jobId}.`);
+      }
+      if (entry.taskId !== undefined) {
+        const state = await jobTaskState(deps.harness, entry.taskId);
+        if (state?.status === "terminal") {
+          const detail = describeTerminalOutcome(state.outcome);
+          if (detail !== "completed") {
+            return toolText(`Job ${jobId} ${detail}; no report was produced.`);
+          }
+        }
       }
       if (entry.workerId === undefined) {
         return toolText(`Job ${jobId} has not started its worker yet; try research_status.`);

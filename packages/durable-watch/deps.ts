@@ -6,6 +6,9 @@
 
 import { type SQLOutputValue, DatabaseSync } from "node:sqlite";
 
+/** Normalized outcome of a terminal job: completed, or failed with its message. */
+export type JobOutcome = { status: "completed" } | { status: "failed"; message: string };
+
 /** One durable agent job row, flattened to what the watcher displays. */
 export interface JobRow {
   /** tasks.record->>'$.input.jobId' — the UUID the tools speak, not tasks.id. */
@@ -16,6 +19,8 @@ export interface JobRow {
   brief: string;
   /** Count of this task's done submissions — the worker's step number. */
   step: number;
+  /** null while live; the normalized outcome once terminal. */
+  outcome: JobOutcome | null;
 }
 
 /**
@@ -54,10 +59,38 @@ FROM tasks t
 WHERE t.kind = ?1 OR json_extract(t.kind, '$') = ?1
 `;
 
-/** Shape of a job task's record: the task input JSON. */
+/** Shape of a job task's record: the task input and state. */
 interface TaskRecord {
   input?: { jobId?: string; brief?: string; topic?: string };
+  state?: { outcome?: TaskOutcomeRecord };
 }
+
+interface TaskOutcomeRecord {
+  status?: string;
+  error?: { message?: string };
+  reason?: string;
+}
+
+/**
+ * Collapse pi-durable's outcome union into the watcher's two states. Failed,
+ * faulted, orphaned, aborted, and a terminal row with no readable outcome all
+ * read as failed: the watcher never calls a silent failure done.
+ */
+const normalizeOutcome = (outcome: TaskOutcomeRecord | undefined): JobOutcome => {
+  if (outcome === undefined) return { status: "failed", message: "unknown outcome" };
+  if (outcome.status === "completed") return { status: "completed" };
+  if (outcome.status === "failed" || outcome.status === "faulted") {
+    return { status: "failed", message: outcome.error?.message ?? outcome.status };
+  }
+  if (outcome.status === "orphaned" || outcome.status === "aborted") {
+    return { status: "failed", message: outcome.reason ?? outcome.status };
+  }
+  return {
+    status: "failed",
+    message:
+      outcome.status === undefined ? "unknown outcome" : `unknown outcome: ${outcome.status}`,
+  };
+};
 
 /**
  * Flatten one SQLite row. A row whose record is missing, unparseable, or has
@@ -84,7 +117,8 @@ export const toJobRow = (row: Record<string, SQLOutputValue>): JobRow | undefine
   if (typeof jobId !== "string" || jobId === "") return undefined;
 
   const brief = input.brief ?? input.topic ?? "";
-  return { jobId, status, brief: typeof brief === "string" ? brief : "", step };
+  const outcome = status === "terminal" ? normalizeOutcome(parsed.state?.outcome) : null;
+  return { jobId, status, brief: typeof brief === "string" ? brief : "", step, outcome };
 };
 
 /** The subset of a prepared statement the query needs. */

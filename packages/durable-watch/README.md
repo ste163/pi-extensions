@@ -1,7 +1,10 @@
 # durable-watch
 
 Watches the durable jobs the current session submitted
-and tells the agent when one of them finishes.
+and tells the agent when one of them finishes, with the job's real outcome:
+completed, or failed with its error message. Failed, faulted, orphaned, and
+aborted jobs all read as failed; a terminal row with no readable outcome is
+failed too, never done.
 
 Everything is session-scoped. The extension keeps its state in memory, keyed
 to the session that created it; nothing is written to disk, and when the
@@ -26,9 +29,10 @@ all use that UUID.
 While the session has UI, a footer status reports how its owned jobs are
 doing, one row per watched agent: how many are still running, tagged with the
 highest step number seen among them — the step count is the number of `done`
-submissions on the task's conversation — and how many have finished. Delivery
-is immediate, so the finished figure is only visible transiently, while an
-alert send is in flight.
+submissions on the task's conversation — how many completed (dim `done`), and
+how many failed (error-colored `failed`, aborted included). Finished counts
+persist for the session. A database read that fails shows an error-colored
+`watch error` next to the agent until a later poll reads it again.
 
 When the session has nothing to report the status is cleared so the row does
 not stay stale. In non-UI modes (`ctx.hasUI` false) the footer is never
@@ -46,18 +50,23 @@ extension calls `pi.sendMessage` with the custom type
 `durable-watch-alert`: when the session is idle the send carries
 `triggerTurn: true`, so it wakes the agent itself; when a turn is active
 (`ctx.isIdle()` false) the message goes out with `deliverAs: "steer"` and
-lands in the running turn. The alert tells the agent to pull the job's status
-and report — `research_status`/`research_report` — summarize it, and stop.
+lands in the running turn. A completed alert tells the agent to pull the job's
+status and report — `research_status`/`research_report` — summarize it, and
+stop. A failed alert carries the error message inline and asks only for
+`research_status` and a failure report; there is no report to pull. A database
+read error sends one alert naming the database and the reason, re-armed only
+after a poll reads successfully again.
 
 Each owned job wakes the session exactly once: the job is marked announced
 before the send, so a send that throws cannot retry on the next poll, and a
-second poll of the same terminal row is skipped. Jobs that were announced drop
-out of the footer's finished count.
+second poll of the same terminal row is skipped. Jobs that finished remain in
+the footer's completed or failed count for the session.
 
 Polling runs every 5 seconds from `session_start`, once immediately, and
-again right after each successful submit, so a DONE job wakes the
-session within about five seconds. A poll is best-effort: a missing, locked,
-or unreadable database is skipped, and no poll failure reaches the session.
+again right after each successful submit, so a terminal job wakes the
+session within about five seconds. A missing, locked, or unreadable database
+sends one alert and shows in the footer until it reads again; UI and send
+failures stay swallowed.
 
 ## Configuration
 

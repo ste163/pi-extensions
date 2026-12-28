@@ -53,6 +53,16 @@ test("describeTerminalOutcome names every settled state", () => {
     "failed: boom",
   );
   assert.equal(describeTerminalOutcome({ status: "failed" }), "failed: unknown error");
+  assert.equal(
+    describeTerminalOutcome({ status: "faulted", error: { message: "threw" } }),
+    "failed: threw",
+  );
+  assert.equal(describeTerminalOutcome({ status: "faulted" }), "failed: faulted");
+  assert.equal(
+    describeTerminalOutcome({ status: "orphaned", reason: "definition gone" }),
+    "failed: definition gone",
+  );
+  assert.equal(describeTerminalOutcome({ status: "orphaned" }), "failed: orphaned");
   assert.equal(describeTerminalOutcome({ status: "aborted" }), "aborted");
   assert.equal(describeTerminalOutcome({ status: "completed" }), "completed");
   assert.equal(describeTerminalOutcome({ status: "completing" }), "settling");
@@ -477,6 +487,14 @@ test("research_status survives terminal, failed, and missing task states", async
   const failed = await status.cb({ jobId: "known" }, liveSignal());
   assert.ok(failed.content[0]?.text.includes("failed: boom"));
 
+  state = { status: "terminal", outcome: { status: "aborted" } };
+  const aborted = await status.cb({ jobId: "known" }, liveSignal());
+  assert.ok(aborted.content[0]?.text.includes("aborted"));
+
+  state = { status: "terminal", outcome: { status: "orphaned", reason: "definition gone" } };
+  const orphaned = await status.cb({ jobId: "known" }, liveSignal());
+  assert.ok(orphaned.content[0]?.text.includes("failed: definition gone"));
+
   state = undefined;
   const missing = await status.cb({ jobId: "known" }, liveSignal());
   // No record means no known phase; the honest answer is "unknown", not a guess,
@@ -514,6 +532,28 @@ test("research_report covers missing jobs, missing workers, and missing reports"
   state.jobs["known"] = { topic: "topic", createdAt: 0, mode: "light", taskId: 7, workerId: 9 };
   const notReady = await reportTool.cb({ jobId: "known" }, liveSignal());
   assert.ok(notReady.content[0]?.text.includes("no report yet"));
+});
+
+test("research_report reports a terminal failed job instead of claiming it is still running", async () => {
+  const state = queueState({
+    jobs: { known: { topic: "topic", createdAt: 0, mode: "light", taskId: 7, workerId: 9 } },
+  });
+  const harness = buildHarness(state);
+  let outcome: unknown = { status: "failed", error: { message: "pass 1 failed: model_error" } };
+  harness.getTask = async () => ({ state: { status: "terminal", outcome } });
+  const { server, tools } = captureServer();
+  registerResearchTools(server as unknown as McpServer, buildDeps(harness));
+
+  const reportTool = tool(tools, "research_report");
+  const failed = await reportTool.cb({ jobId: "known" }, liveSignal());
+  assert.ok(failed.content[0]?.text.includes("failed: pass 1 failed: model_error"));
+  assert.ok(failed.content[0]?.text.includes("no report was produced"));
+  assert.ok(!failed.content[0]?.text.includes("still running"));
+
+  outcome = { status: "aborted" };
+  const aborted = await reportTool.cb({ jobId: "known" }, liveSignal());
+  assert.ok(aborted.content[0]?.text.includes("aborted"));
+  assert.ok(aborted.content[0]?.text.includes("no report was produced"));
 });
 
 test("research_report writes the full report file and returns the bounded summary", async () => {

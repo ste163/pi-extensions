@@ -9,7 +9,9 @@
  * message the moment the poll sees it: `pi.sendMessage` with `deliverAs:
  * "steer"` while a turn is active, and with `triggerTurn: true` when the
  * session is idle, so the agent wakes within one poll interval to pull its
- * status and report and summarize the result. Every owned job wakes the
+ * status and report and summarize the result. A completed and a failed job
+ * alert differently: failed carries its error inline and asks only for
+ * `research_status`. Every owned job wakes the
  * session exactly once. Nothing is persisted: ownership, alerts and the
  * footer all die with the session.
  */
@@ -25,7 +27,7 @@ import {
   STATUS_KEY,
   type AgentDescriptor,
 } from "./config.ts";
-import { DEFAULT_DEPS, type DurableWatchDeps, type JobRow } from "./deps.ts";
+import { DEFAULT_DEPS, type DurableWatchDeps, type JobOutcome, type JobRow } from "./deps.ts";
 
 /** tasks.status value that means the job is finished. */
 const TERMINAL_STATUS = "terminal";
@@ -44,11 +46,12 @@ const ALERT_CUSTOM_TYPE = "durable-watch-alert";
 
 const JOB_ID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-/** Alert content input: the finished job and the agent that owns it. */
+/** Alert content input: the finished job, its outcome, and the agent that owns it. */
 interface Alert {
   agent: AgentDescriptor;
   jobId: string;
   brief: string;
+  outcome: JobOutcome;
 }
 
 /** State of one session; created per extension factory call, never persisted. */
@@ -57,12 +60,16 @@ interface WatchState {
   owned: Set<string>;
   /** Job UUIDs whose alert has already been sent to the session. */
   announced: Set<string>;
-  /** Job UUIDs whose alert has entered the session. */
-  delivered: Set<string>;
   /** Which agent each owned job belongs to, by job UUID. */
   agentOf: Map<string, AgentDescriptor>;
   /** Non-terminal jobs, keyed by agent id then job UUID. */
   active: Map<string, Map<string, JobRow>>;
+  /** Outcomes of owned jobs the poll saw terminal, kept for the session footer. */
+  finished: Map<string, JobOutcome>;
+  /** Last read error per agent id; cleared by the next successful poll. */
+  watchError: Map<string, string>;
+  /** Agents whose read-error alert already fired; re-armed by a good poll. */
+  errorAnnounced: Set<string>;
   /** Clears the poll timer, or undefined when not polling. */
   timer: (() => void) | undefined;
   /** Latest handler context: the only place the footer UI is reachable from. */
@@ -77,9 +84,11 @@ interface WatchState {
 const createSessionState = (agents: readonly AgentDescriptor[]): WatchState => ({
   owned: new Set<string>(),
   announced: new Set<string>(),
-  delivered: new Set<string>(),
   agentOf: new Map<string, AgentDescriptor>(),
   active: new Map<string, Map<string, JobRow>>(),
+  finished: new Map<string, JobOutcome>(),
+  watchError: new Map<string, string>(),
+  errorAnnounced: new Set<string>(),
   timer: undefined,
   ctx: undefined,
   agents,
@@ -96,10 +105,36 @@ const alertText = (alert: Alert): string => {
   const report = reportToolName(alert.agent);
   const status = alert.agent.statusTool;
   const brief = alert.brief === "" ? "" : ` '${alert.brief}'`;
+  if (alert.outcome.status === "failed") {
+    return (
+      `${alert.agent.label} job ${alert.jobId}${brief} failed: ${alert.outcome.message}. ` +
+      `Call ${status}('${alert.jobId}') and report the failure to the user; there is no report to pull.`
+    );
+  }
   return (
     `${alert.agent.label} job ${alert.jobId}${brief} finished. Pull its status and report with ` +
     `${status}('${alert.jobId}') and ${report}('${alert.jobId}'), then give a concise summary and stop.`
   );
+};
+
+/** Alert text for an agent database the watcher could not read. */
+const watchErrorText = (agent: AgentDescriptor, message: string): string =>
+  `durable-watch: cannot read the ${agent.label} database: ${message}. Watching is paused until it reads again.`;
+
+/** Deliver one alert into the session: steer a running turn, wake an idle one. */
+const sendAlert = (pi: ExtensionAPI, state: WatchState, content: string): void => {
+  const ctx = state.ctx;
+  if (ctx !== undefined && !ctx.isIdle()) {
+    pi.sendMessage(
+      { customType: ALERT_CUSTOM_TYPE, content, display: true },
+      { deliverAs: "steer" },
+    );
+  } else {
+    pi.sendMessage(
+      { customType: ALERT_CUSTOM_TYPE, content, display: true },
+      { triggerTurn: true },
+    );
+  }
 };
 
 /**
@@ -114,14 +149,14 @@ export interface AgentCounts {
   readonly label: string;
   readonly running: number;
   readonly newestStep: number;
-  readonly done: number;
+  readonly completed: number;
+  readonly failed: number;
 }
 
 /**
  * Footer rows in the repo's hooks format: accent label, colon,
- * colored state. Label and running count are accent, a done count is
- * dim; `error` stays reserved because this extension reports no failure
- * state. Pure: same counts in, same colored parts out.
+ * colored state. Running and completed are accent/dim; failed uses the
+ * error color so a dead job never reads as done.
  */
 export function buildFooterParts(counts: readonly AgentCounts[], theme: FooterTheme): string[] {
   const parts: string[] = [];
@@ -132,9 +167,14 @@ export function buildFooterParts(counts: readonly AgentCounts[], theme: FooterTh
       const running = `${agent.running} running (step ${agent.newestStep})`;
       parts.push(` ${theme.fg("accent", `${agent.label}:`)} ${theme.fg("accent", running)}`);
     }
-    if (agent.done > 0) {
+    if (agent.completed > 0) {
       parts.push(
-        ` ${theme.fg("accent", `${agent.label}:`)} ${theme.fg("dim", `${agent.done} done`)}`,
+        ` ${theme.fg("accent", `${agent.label}:`)} ${theme.fg("dim", `${agent.completed} done`)}`,
+      );
+    }
+    if (agent.failed > 0) {
+      parts.push(
+        ` ${theme.fg("accent", `${agent.label}:`)} ${theme.fg("error", `${agent.failed} failed`)}`,
       );
     }
   }
@@ -156,25 +196,32 @@ const renderFooter = (state: WatchState): void => {
     for (const row of rows?.values() ?? []) {
       if (row.step > newestStep) newestStep = row.step;
     }
-    let done = 0;
-    for (const jobId of state.announced) {
-      if (state.agentOf.get(jobId) === agent && !state.delivered.has(jobId)) done += 1;
+    let completed = 0;
+    let failed = 0;
+    for (const jobId of state.owned) {
+      if (state.agentOf.get(jobId) !== agent) continue;
+      const outcome = state.finished.get(jobId);
+      if (outcome === undefined) continue;
+      if (outcome.status === "completed") completed += 1;
+      else failed += 1;
     }
-    return { label: agent.label, running: rows?.size ?? 0, newestStep, done };
+    return { label: agent.label, running: rows?.size ?? 0, newestStep, completed, failed };
   });
 
   const parts = buildFooterParts(counts, ctx.ui.theme);
+  const watchErrors = state.agents
+    .filter((agent) => state.watchError.has(agent.id))
+    .map(
+      (agent) =>
+        ` ${ctx.ui.theme.fg("accent", `${agent.label}:`)} ${ctx.ui.theme.fg("error", "watch error")}`,
+    );
 
-  ctx.ui.setStatus(STATUS_KEY, parts.length === 0 ? undefined : parts.join("  "));
-};
-
-/** One agent's job rows; a failing database reads as no rows. */
-const pollAgent = async (deps: DurableWatchDeps, agent: AgentDescriptor): Promise<JobRow[]> => {
-  try {
-    return await deps.queryJobs(agent.dbPath, agent.kind);
-  } catch {
-    return [];
-  }
+  ctx.ui.setStatus(
+    STATUS_KEY,
+    parts.length === 0 && watchErrors.length === 0
+      ? undefined
+      : [...parts, ...watchErrors].join("  "),
+  );
 };
 
 export const durableWatchExtension =
@@ -188,7 +235,24 @@ export const durableWatchExtension =
     /** Read every agent database once, then refresh the footer. Never throws. */
     const poll = async (): Promise<void> => {
       try {
-        const batches = await Promise.all(state.agents.map((agent) => pollAgent(deps, agent)));
+        const batches = await Promise.all(
+          state.agents.map(async (agent) => {
+            try {
+              const rows = await deps.queryJobs(agent.dbPath, agent.kind);
+              state.watchError.delete(agent.id);
+              state.errorAnnounced.delete(agent.id);
+              return rows;
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              state.watchError.set(agent.id, message);
+              if (!state.errorAnnounced.has(agent.id)) {
+                state.errorAnnounced.add(agent.id);
+                sendAlert(pi, state, watchErrorText(agent, message));
+              }
+              return [];
+            }
+          }),
+        );
         for (const [index, rows] of batches.entries()) {
           const agent = state.agents[index];
           if (agent === undefined) continue;
@@ -199,25 +263,19 @@ export const durableWatchExtension =
               state.active.get(agent.id)?.delete(row.jobId);
               if (state.announced.has(row.jobId)) continue;
 
-              // Mark the job delivered before sending: if the send throws,
+              // Mark the job announced before sending: if the send throws,
               // the announced check blocks a retry storm on the next poll.
               state.announced.add(row.jobId);
-              state.delivered.add(row.jobId);
-              const content = alertText({ agent, jobId: row.jobId, brief: row.brief });
-              const ctx = state.ctx;
-              if (ctx !== undefined && !ctx.isIdle()) {
-                // A turn is running: steer the alert into the session.
-                pi.sendMessage(
-                  { customType: ALERT_CUSTOM_TYPE, content, display: true },
-                  { deliverAs: "steer" },
-                );
-              } else {
-                // Idle: the send itself triggers the wake turn.
-                pi.sendMessage(
-                  { customType: ALERT_CUSTOM_TYPE, content, display: true },
-                  { triggerTurn: true },
-                );
-              }
+              const outcome: JobOutcome = row.outcome ?? {
+                status: "failed",
+                message: "unknown outcome",
+              };
+              state.finished.set(row.jobId, outcome);
+              sendAlert(
+                pi,
+                state,
+                alertText({ agent, jobId: row.jobId, brief: row.brief, outcome }),
+              );
             } else {
               const active = state.active.get(agent.id) ?? new Map<string, JobRow>();
               active.set(row.jobId, row);
@@ -227,8 +285,7 @@ export const durableWatchExtension =
         }
         renderFooter(state);
       } catch {
-        // The poll is best-effort: a broken database, UI or timer never
-        // reaches the session.
+        // The poll is best-effort: a broken UI or timer never reaches the session.
       }
     };
 
