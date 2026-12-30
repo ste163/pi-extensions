@@ -87,6 +87,13 @@ async function logPhaseUsage(
   );
 }
 
+/** Submission failure text: the reason plus its persisted detail when present. */
+const settlementFailure = (reason: string, detail: unknown): string => {
+  if (detail === undefined) return reason;
+  const text = typeof detail === "string" ? detail : JSON.stringify(detail);
+  return text === undefined || text === "" ? reason : `${reason}: ${text}`;
+};
+
 // ---------------------------------------------------------------------------
 // State shapes (object-literal types: pi-durable documents require the
 // JsonObject index signature, which interfaces do not satisfy implicitly)
@@ -516,6 +523,7 @@ export const ResearchJob = defineTask<ResearchJobInput, ResearchJobState, Resear
         return;
       }
       if (settled.status !== "done") {
+        const failure = settlementFailure(settled.reason, settled.detail);
         await logPhaseUsage(
           runtime,
           workerId,
@@ -523,7 +531,7 @@ export const ResearchJob = defineTask<ResearchJobInput, ResearchJobState, Resear
           task.input.jobId,
           `pass:${passNumber}`,
           Date.now() - started,
-          `outcome=failed reason=${settled.reason}`,
+          `outcome=failed reason=${failure}`,
         );
         await runtime.commit(async (tx) => {
           await clearLease(tx, task.input.jobId);
@@ -531,7 +539,7 @@ export const ResearchJob = defineTask<ResearchJobInput, ResearchJobState, Resear
             status: "terminal",
             outcome: {
               status: "failed",
-              error: { message: `pass ${passNumber} failed: ${settled.reason}` },
+              error: { message: `pass ${passNumber} failed: ${failure}` },
             },
           };
         }, context);

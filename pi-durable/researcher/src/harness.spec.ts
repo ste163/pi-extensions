@@ -39,6 +39,7 @@ const MODEL: ResolvedModel = {
   contextWindow: 65536,
   maxTokens: 4096,
   reasoning: true,
+  apiKey: "box-secret",
 };
 
 const fakeWeb: WebApi = {
@@ -75,9 +76,9 @@ test("modelProvider exposes the resolved worker model", () => {
   assert.equal(models[0]?.id, "worker-1");
 });
 
-test("modelProvider resolves keyless auth for the local server", async () => {
-  // Regression: auth resolved to {}, pi-ai reported "No API key for
-  // provider", and every worker run died with model_error.
+test("modelProvider resolves the configured provider API key", async () => {
+  // Regression: auth resolved to a hardcoded dummy key and every worker run
+  // died with 401 authentication_error.
   const provider = modelProvider(MODEL);
   const resolve = provider.auth?.apiKey?.resolve;
   assert.ok(resolve !== undefined);
@@ -85,7 +86,7 @@ test("modelProvider resolves keyless auth for the local server", async () => {
     ctx: { env: async () => undefined, fileExists: async () => false },
     signal: new AbortController().signal,
   });
-  assert.equal(result?.auth.apiKey, "ollama");
+  assert.equal(result?.auth.apiKey, "box-secret");
   assert.equal(result?.source, "box");
 });
 

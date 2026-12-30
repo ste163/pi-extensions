@@ -5,10 +5,11 @@
  * filesystem and network wiring lives here.
  *
  * The config file and the model it names are loaded before anything else: a
- * missing config key or a missing model fact stops the process here, with a
- * message naming the key and the file, instead of surfacing later as a model
- * error. The shell environment is never consulted, except
- * `PI_CODING_AGENT_DIR` for locating pi's settings and models files.
+ * missing config key, a missing model fact, or a missing provider API key stops
+ * the process here, with a message naming the key and the file, instead of
+ * surfacing later as a model error. The shell environment is consulted only for
+ * `PI_CODING_AGENT_DIR` (locating pi's settings and models files) and for the
+ * `$NAME` reference in a provider's `apiKey`.
  */
 
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -29,7 +30,12 @@ const loadOrExit = (homeDir: string): Startup => {
   const projectRoot = fileURLToPath(new URL("..", import.meta.url));
   try {
     const config = loadConfig(configPath(projectRoot));
-    const model = resolveModel(config.model, agentDirPath(homeDir, process.env), defaultConfigFs);
+    const model = resolveModel(
+      config.model,
+      agentDirPath(homeDir, process.env),
+      defaultConfigFs,
+      process.env,
+    );
     return { config, model };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

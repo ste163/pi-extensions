@@ -27,12 +27,14 @@ all use that UUID.
 ## Footer
 
 While the session has UI, a footer status reports how its owned jobs are
-doing, one row per watched agent: how many are still running, tagged with the
-highest step number seen among them — the step count is the number of `done`
-submissions on the task's conversation — how many completed (dim `done`), and
-how many failed (error-colored `failed`, aborted included). Finished counts
-persist for the session. A database read that fails shows an error-colored
-`watch error` next to the agent until a later poll reads it again.
+doing, one row per watched agent, in the order queued, running, done, failed:
+how many are queued (dim `queued`: submitted, no task row yet), how many are
+running, tagged with the highest step number seen among them — the step count
+is the number of `done` submissions on the task's conversation — how many
+completed (dim `done`), and how many failed (error-colored `failed`, aborted
+included). Finished counts persist for the session. A database read that fails
+shows an error-colored `watch error` next to the agent until a later poll reads
+it again. A session with no owned job shows nothing.
 
 When the session has nothing to report the status is cleared so the row does
 not stay stale. In non-UI modes (`ctx.hasUI` false) the footer is never
@@ -62,9 +64,12 @@ before the send, so a send that throws cannot retry on the next poll, and a
 second poll of the same terminal row is skipped. Jobs that finished remain in
 the footer's completed or failed count for the session.
 
-Polling runs every 5 seconds from `session_start`, once immediately, and
-again right after each successful submit, so a terminal job wakes the
-session within about five seconds. A missing, locked, or unreadable database
+Polling starts when a successful submit claims an owned job: a poll runs
+right away and the timer polls every 5 seconds while any owned job is queued
+or running, so a terminal job wakes the session within about five seconds.
+The timer stops once every owned job is terminal, and a later submit arms it
+again. `session_start` only records the handler context: a session with no
+owned job never reads a database. A missing, locked, or unreadable database
 sends one alert and shows in the footer until it reads again; UI and send
 failures stay swallowed.
 

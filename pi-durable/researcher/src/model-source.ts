@@ -16,6 +16,7 @@ export interface ResolvedModel {
   contextWindow: number;
   maxTokens: number;
   reasoning: boolean;
+  apiKey: string;
 }
 
 /** pi's models.json default when a model omits maxTokens. */
@@ -91,8 +92,52 @@ const baseUrlOf = (
   return raw.trim();
 };
 
+/** Resolve pi's `apiKey` field: literal, or `$NAME` read from the environment. */
+const resolveApiKey = (
+  providerEntry: Record<string, unknown>,
+  provider: string,
+  path: string,
+  env: Record<string, string | undefined>,
+): string => {
+  const raw = providerEntry["apiKey"];
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new ConfigError(`${path}: provider "${provider}" has no apiKey`, {
+      key: "MODEL",
+      path,
+    });
+  }
+  const value = raw.trim();
+  if (value.startsWith("!")) {
+    throw new ConfigError(
+      `${path}: provider "${provider}" apiKey command form is not supported; use a literal or $NAME`,
+      { key: "MODEL", path },
+    );
+  }
+  if (!value.startsWith("$")) return value;
+  const name = value.slice(1);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new ConfigError(`${path}: provider "${provider}" apiKey "${value}" is not $NAME`, {
+      key: "MODEL",
+      path,
+    });
+  }
+  const resolved = env[name];
+  if (typeof resolved !== "string" || resolved === "") {
+    throw new ConfigError(
+      `${path}: provider "${provider}" apiKey needs $${name}, which is not set in the environment`,
+      { key: "MODEL", path },
+    );
+  }
+  return resolved;
+};
+
 /** Resolve `default` or `provider/model` to the model facts in pi's files. */
-export const resolveModel = (request: string, agentDir: string, fs: ConfigFs): ResolvedModel => {
+export const resolveModel = (
+  request: string,
+  agentDir: string,
+  fs: ConfigFs,
+  env: Record<string, string | undefined>,
+): ResolvedModel => {
   const settingsPath = join(agentDir, "settings.json");
   const modelsPath = join(agentDir, "models.json");
   const settings = readJson(settingsPath, fs);
@@ -134,5 +179,6 @@ export const resolveModel = (request: string, agentDir: string, fs: ConfigFs): R
     contextWindow,
     maxTokens,
     reasoning: modelEntry["reasoning"] === true,
+    apiKey: resolveApiKey(providerEntry, split.provider, modelsPath, env),
   };
 };

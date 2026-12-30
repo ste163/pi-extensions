@@ -43,6 +43,7 @@ const MODEL: ResolvedModel = {
   contextWindow: 65536,
   maxTokens: 4096,
   reasoning: true,
+  apiKey: "box-secret",
 };
 
 // ---------------------------------------------------------------------------

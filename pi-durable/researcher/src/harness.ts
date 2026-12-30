@@ -53,8 +53,8 @@ export function modelProvider(
     baseUrl,
     auth: {
       apiKey: {
-        name: "No key (local server)",
-        resolve: async () => ({ auth: { apiKey: "ollama" }, source: model.provider }),
+        name: "Provider API key",
+        resolve: async () => ({ auth: { apiKey: model.apiKey }, source: model.provider }),
       },
     },
     models: [modelDefinition(model, baseUrl)],

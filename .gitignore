@@ -2,3 +2,4 @@ node_modules/
 coverage/
 *.log
 packages/pi-to-go/runtime/
+.codebase-memory

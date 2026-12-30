@@ -235,6 +235,7 @@ test("workerModelRef builds the model the queue claims jobs on", () => {
     contextWindow: 65536,
     maxTokens: 4096,
     reasoning: true,
+    apiKey: "box-secret",
   };
   assert.deepEqual(workerModelRef(model), { provider: "box", modelId: "worker-1" });
 });

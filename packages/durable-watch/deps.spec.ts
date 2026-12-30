@@ -227,6 +227,20 @@ test("the query maps rows and keeps only the usable ones", () => {
   ]);
 });
 
+test("the query matches the plain kind text without parsing kind as JSON", () => {
+  let sql = "";
+  const db: JobDatabase = {
+    prepare: (text: string) => {
+      sql = text;
+      return { all: () => [] };
+    },
+    close: () => {},
+  };
+  makeQueryJobs(() => db)("/db/research.sqlite", "research.job");
+  assert.ok(sql.includes("t.kind = ?1"));
+  assert.ok(!sql.includes("json_extract"));
+});
+
 test("the query passes the agent kind through and always closes the database", () => {
   const kinds: string[] = [];
   const closed = { closed: 0 };

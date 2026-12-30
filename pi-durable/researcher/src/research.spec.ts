@@ -148,7 +148,9 @@ const INPUT: ResearchJobInput = {
   mode: "deep",
 };
 
-type Settled = { status: "done" } | { status: "unanswered"; reason: string };
+type Settled =
+  | { status: "done" }
+  | { status: "unanswered"; reason: string; detail?: unknown };
 
 interface FakeWorker {
   submitted: { content: string; requestId: string }[];
@@ -386,6 +388,25 @@ test("an unsettled non-turn_limit pass fails the job with the reason", async () 
   });
   const line = result.logs.find((entry) => entry.includes("phase=pass:1"));
   assert.ok(line !== undefined && line.includes("reason=model_error"));
+});
+
+test("an unsettled pass carries its persisted detail into the job error and log", async () => {
+  const detail = '401: {"type":"authentication_error","message":"missing or wrong API key"}';
+  const result = await runPhase({ phase: "run", pass: 0 }, undefined, {
+    status: "unanswered",
+    reason: "model_error",
+    detail,
+  });
+  assert.deepEqual(result.commits[1], {
+    status: "terminal",
+    outcome: {
+      status: "failed",
+      error: { message: `pass 1 failed: model_error: ${detail}` },
+    },
+  });
+  const line = result.logs.find((entry) => entry.includes("phase=pass:1"));
+  assert.ok(line !== undefined && line.includes("outcome=failed"));
+  assert.ok(line !== undefined && line.includes("missing or wrong API key"));
 });
 
 test("turn_limit on a non-last pass advances the checkpoint", async () => {

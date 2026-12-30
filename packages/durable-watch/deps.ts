@@ -39,12 +39,12 @@ export interface DurableWatchDeps {
   makeInterval: MakeInterval;
 }
 
-// Verified against the live agent databases by the orchestrator: a job is a
-// task whose kind is the agent's task name — stored JSON-encoded as
-// "research.job" in the column, so both the quoted and the plain form are
-// matched. Its step count is the number of 'done' submissions on conversations
-// owned by the task's conversation. Queued research jobs have no task row yet
-// (they live in the researcher's own queue document), so they are not rows here.
+// A job is a task whose kind is the agent's task name. The column stores that
+// name as plain text, so exact text equality matches. Parsing the column as JSON
+// would fail on names like pi.generation. Its step count is the number of 'done'
+// submissions on conversations owned by the task's conversation. Queued research
+// jobs have no task row yet (they live in the researcher's own queue document), so
+// they are not rows here.
 const SELECT_JOBS = `
 SELECT
   t.record AS record,
@@ -56,7 +56,7 @@ SELECT
     WHERE c.owner_task_id = t.conversation_id AND s.status = 'done'
   ) AS step
 FROM tasks t
-WHERE t.kind = ?1 OR json_extract(t.kind, '$') = ?1
+WHERE t.kind = ?1
 `;
 
 /** Shape of a job task's record: the task input and state. */

@@ -4,8 +4,9 @@
  * A session that submits a job owns it: the `tool_result` of a successful
  * submit (`research_submit`) hands the job UUID to this extension, and from
  * then on the footer shows how
- * many of the session's jobs are still running, per agent, each with its
- * newest step number. A finished job is pushed to the session as a custom
+ * many of the session's jobs are queued, still running, done, or failed, per
+ * agent, each running job with its newest step number. A finished job is pushed
+ * to the session as a custom
  * message the moment the poll sees it: `pi.sendMessage` with `deliverAs:
  * "steer"` while a turn is active, and with `triggerTurn: true` when the
  * session is idle, so the agent wakes within one poll interval to pull its
@@ -13,7 +14,9 @@
  * alert differently: failed carries its error inline and asks only for
  * `research_status`. Every owned job wakes the
  * session exactly once. Nothing is persisted: ownership, alerts and the
- * footer all die with the session.
+ * footer all die with the session. Polling starts only when the session owns a
+ * job and stops when every owned job is terminal: a session with no job never
+ * reads a database or shows a footer.
  */
 
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
@@ -147,6 +150,7 @@ export type FooterTheme = Pick<Theme, "fg">;
 /** One agent's footer counts. */
 export interface AgentCounts {
   readonly label: string;
+  readonly queued: number;
   readonly running: number;
   readonly newestStep: number;
   readonly completed: number;
@@ -155,7 +159,7 @@ export interface AgentCounts {
 
 /**
  * Footer rows in the repo's hooks format: accent label, colon,
- * colored state. Running and completed are accent/dim; failed uses the
+ * colored state. Queued, running, and completed are accent/dim; failed uses the
  * error color so a dead job never reads as done.
  */
 export function buildFooterParts(counts: readonly AgentCounts[], theme: FooterTheme): string[] {
@@ -163,6 +167,11 @@ export function buildFooterParts(counts: readonly AgentCounts[], theme: FooterTh
   for (const agent of counts) {
     // The colon rides inside the themed label span: an uncolored separator
     // between label and state reads as a rendering glitch in the footer.
+    if (agent.queued > 0) {
+      parts.push(
+        ` ${theme.fg("accent", `${agent.label}:`)} ${theme.fg("dim", `${agent.queued} queued`)}`,
+      );
+    }
     if (agent.running > 0) {
       const running = `${agent.running} running (step ${agent.newestStep})`;
       parts.push(` ${theme.fg("accent", `${agent.label}:`)} ${theme.fg("accent", running)}`);
@@ -196,16 +205,27 @@ const renderFooter = (state: WatchState): void => {
     for (const row of rows?.values() ?? []) {
       if (row.step > newestStep) newestStep = row.step;
     }
+    let queued = 0;
     let completed = 0;
     let failed = 0;
     for (const jobId of state.owned) {
       if (state.agentOf.get(jobId) !== agent) continue;
       const outcome = state.finished.get(jobId);
-      if (outcome === undefined) continue;
+      if (outcome === undefined) {
+        if (!(rows?.has(jobId) ?? false)) queued += 1;
+        continue;
+      }
       if (outcome.status === "completed") completed += 1;
       else failed += 1;
     }
-    return { label: agent.label, running: rows?.size ?? 0, newestStep, completed, failed };
+    return {
+      label: agent.label,
+      queued,
+      running: rows?.size ?? 0,
+      newestStep,
+      completed,
+      failed,
+    };
   });
 
   const parts = buildFooterParts(counts, ctx.ui.theme);
@@ -232,8 +252,23 @@ export const durableWatchExtension =
     // is a parameter so specs never read the real settings file.
     const state = createSessionState(agentsFor(loadConfigFn()));
 
+    /** True while any owned job has not yet reached a terminal outcome. */
+    const hasUnfinished = (): boolean => {
+      for (const jobId of state.owned) {
+        if (!state.finished.has(jobId)) return true;
+      }
+      return false;
+    };
+
+    const stopPolling = (): void => {
+      const stop = state.timer;
+      state.timer = undefined;
+      if (stop !== undefined) stop();
+    };
+
     /** Read every agent database once, then refresh the footer. Never throws. */
     const poll = async (): Promise<void> => {
+      if (!hasUnfinished()) return;
       try {
         const batches = await Promise.all(
           state.agents.map(async (agent) => {
@@ -284,6 +319,7 @@ export const durableWatchExtension =
           }
         }
         renderFooter(state);
+        if (!hasUnfinished()) stopPolling();
       } catch {
         // The poll is best-effort: a broken UI or timer never reaches the session.
       }
@@ -291,23 +327,25 @@ export const durableWatchExtension =
 
     pi.on("tool_result", (event, ctx) => {
       state.ctx = ctx;
-      if (!isSubmitResult(event.toolName, state.agents) || event.isError) return;
+      if (event.isError) return;
+      const agent = state.agents.find((candidate) => isSubmitTool(candidate, event.toolName));
+      if (agent === undefined) return;
       const jobId = extractJobId(event.content);
       if (jobId === undefined) return;
       state.owned.add(jobId);
+      state.agentOf.set(jobId, agent);
+      if (state.timer === undefined) {
+        state.timer = deps.makeInterval(() => void poll(), POLL_MS);
+      }
       void poll();
     });
 
     pi.on("session_start", (_event, ctx) => {
       state.ctx = ctx;
-      state.timer = deps.makeInterval(() => void poll(), POLL_MS);
-      void poll();
     });
 
     pi.on("session_shutdown", () => {
-      const stop = state.timer;
-      state.timer = undefined;
-      if (stop !== undefined) stop();
+      stopPolling();
     });
   };
 

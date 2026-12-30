@@ -151,13 +151,38 @@ test("the extension reads its database path from the settings namespace", async 
   const deps: DurableWatchDeps = {
     queryJobs: async (dbPath: string) => {
       paths.push(dbPath);
-      return [];
+      return [row(JOB, "running", "topic", 1)];
     },
     makeInterval: () => () => {},
   };
   const pi = createFakePi();
   await start(deps, pi);
+  await pi.handlers.tool_result?.(
+    {
+      toolName: "research_submit",
+      isError: false,
+      content: [{ type: "text", text: JOB }],
+    } as never,
+    createCtx(pi) as never,
+  );
+  await settle();
   assert.deepEqual(paths, [DB_PATH]);
+});
+
+test("a session with no owned job never touches a database", async () => {
+  const pi = createFakePi();
+  let queries = 0;
+  const deps: DurableWatchDeps = {
+    queryJobs: async () => {
+      queries += 1;
+      return [row(JOB, "terminal", "topic", 1)];
+    },
+    makeInterval: () => () => {},
+  };
+  await start(deps, pi);
+  assert.equal(queries, 0);
+  assert.deepEqual(pi.sent, []);
+  assert.deepEqual(pi.statusCalls, []);
 });
 
 test("an unconfigured watcher fails the load loudly instead of polling nothing", () => {
@@ -188,9 +213,17 @@ test("fake pi exposes a void sendMessage", () => {
   assert.equal(typeof pi.sendMessage, "function");
 });
 
+test("footer part counts queued jobs first", () => {
+  const parts = buildFooterParts(
+    [{ label: "research", queued: 2, running: 0, newestStep: 0, completed: 0, failed: 0 }],
+    identityTheme,
+  );
+  assert.deepEqual(parts, [" research: 2 queued"]);
+});
+
 test("footer part counts running jobs with the newest step", () => {
   const counts: AgentCounts[] = [
-    { label: "research", running: 2, newestStep: 7, completed: 0, failed: 0 },
+    { label: "research", queued: 0, running: 2, newestStep: 7, completed: 0, failed: 0 },
   ];
   const parts = buildFooterParts(counts, identityTheme);
   assert.deepEqual(parts, [" research: 2 running (step 7)"]);
@@ -198,7 +231,7 @@ test("footer part counts running jobs with the newest step", () => {
 
 test("footer part counts finished jobs", () => {
   const parts = buildFooterParts(
-    [{ label: "research", running: 0, newestStep: 0, completed: 1, failed: 0 }],
+    [{ label: "research", queued: 0, running: 0, newestStep: 0, completed: 1, failed: 0 }],
     identityTheme,
   );
   assert.deepEqual(parts, [" research: 1 done"]);
@@ -213,7 +246,7 @@ test("footer part counts failed jobs in the error color", () => {
     },
   };
   const parts = buildFooterParts(
-    [{ label: "research", running: 0, newestStep: 0, completed: 1, failed: 2 }],
+    [{ label: "research", queued: 0, running: 0, newestStep: 0, completed: 1, failed: 2 }],
     theme,
   );
   assert.deepEqual(parts, [" research: 1 done", " research: 2 failed"]);
@@ -221,15 +254,16 @@ test("footer part counts failed jobs in the error color", () => {
   assert.ok(colors.some((call) => call.color === "dim" && call.text === "1 done"));
 });
 
-test("footer reports one row per count: running first, then finished", () => {
+test("footer reports one row per count: queued, running, then finished", () => {
   const parts = buildFooterParts(
     [
-      { label: "research", running: 1, newestStep: 4, completed: 1, failed: 0 },
-      { label: "research", running: 2, newestStep: 9, completed: 0, failed: 1 },
+      { label: "research", queued: 1, running: 1, newestStep: 4, completed: 1, failed: 0 },
+      { label: "research", queued: 0, running: 2, newestStep: 9, completed: 0, failed: 1 },
     ],
     identityTheme,
   );
   assert.deepEqual(parts, [
+    " research: 1 queued",
     " research: 1 running (step 4)",
     " research: 1 done",
     " research: 2 running (step 9)",
@@ -239,7 +273,7 @@ test("footer reports one row per count: running first, then finished", () => {
 
 test("footer is empty with no running and no finished jobs", () => {
   const parts = buildFooterParts(
-    [{ label: "research", running: 0, newestStep: 0, completed: 0, failed: 0 }],
+    [{ label: "research", queued: 0, running: 0, newestStep: 0, completed: 0, failed: 0 }],
     identityTheme,
   );
   assert.deepEqual(parts, []);
@@ -324,7 +358,15 @@ test("a finished owned job steers a running turn", async () => {
 
 test("each owned job wakes the session exactly once", async () => {
   const pi = createFakePi();
-  const deps = rowDeps({ [RESEARCH_KIND]: [row(JOB, "terminal", "topic", 1)] });
+  let fire: (() => void) | undefined;
+  const deps = rowDeps(
+    { [RESEARCH_KIND]: [row(JOB, "terminal", "topic", 1)] },
+    {
+      intervalFires: (fn) => {
+        fire = fn;
+      },
+    },
+  );
   await start(deps, pi);
   await pi.handlers.tool_result?.(
     {
@@ -338,7 +380,7 @@ test("each owned job wakes the session exactly once", async () => {
   assert.equal(pi.sent.length, 1);
 
   // Later polls see the same terminal row and stay quiet.
-  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
+  fire?.();
   await settle();
   assert.equal(pi.sent.length, 1);
 });
@@ -452,12 +494,20 @@ test("a terminal row without an outcome still reads as failed", async () => {
 
 test("finished counts persist in the footer for the session", async () => {
   const pi = createFakePi();
-  const deps = rowDeps({
-    [RESEARCH_KIND]: [
-      row(JOB, "terminal", "one", 1, { status: "completed" }),
-      row(OTHER_JOB, "terminal", "two", 2, { status: "failed", message: "boom" }),
-    ],
-  });
+  let fire: (() => void) | undefined;
+  const deps = rowDeps(
+    {
+      [RESEARCH_KIND]: [
+        row(JOB, "terminal", "one", 1, { status: "completed" }),
+        row(OTHER_JOB, "terminal", "two", 2, { status: "failed", message: "boom" }),
+      ],
+    },
+    {
+      intervalFires: (fn) => {
+        fire = fn;
+      },
+    },
+  );
   await start(deps, pi);
   const submit = async (jobId: string): Promise<void> => {
     await pi.handlers.tool_result?.(
@@ -474,7 +524,7 @@ test("finished counts persist in the footer for the session", async () => {
   await submit(OTHER_JOB);
   assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 done   research: 1 failed");
 
-  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
+  fire?.();
   await settle();
   assert.equal(pi.sent.length, 2);
   assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 done   research: 1 failed");
@@ -483,47 +533,124 @@ test("finished counts persist in the footer for the session", async () => {
 test("a broken agent database alerts once and shows a footer error until it reads again", async () => {
   const pi = createFakePi();
   let failing = true;
+  let fire: (() => void) | undefined;
   const deps: DurableWatchDeps = {
     queryJobs: async () => {
       if (failing) throw new Error("locked db");
       return [];
     },
-    makeInterval: () => () => undefined,
-  };
-  await start(deps, pi);
-
-  assert.equal(pi.sent.length, 1);
-  assert.ok((pi.sent[0]?.content ?? "").includes("cannot read the research database: locked db"));
-  assert.ok((pi.statusCalls.at(-1)?.text ?? "").includes("research: watch error"));
-
-  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
-  await settle();
-  assert.equal(pi.sent.length, 1);
-
-  failing = false;
-  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
-  await settle();
-  assert.equal(pi.statusCalls.at(-1)?.text, undefined);
-
-  failing = true;
-  pi.handlers.session_start?.({} as never, createCtx(pi) as never);
-  await settle();
-  assert.equal(pi.sent.length, 2);
-});
-
-test("the poll timer is cancelled at shutdown", async () => {
-  const pi = createFakePi();
-  let cancelled = 0;
-  const deps: DurableWatchDeps = {
-    queryJobs: async () => [],
-    makeInterval: () => {
-      cancelled += 1;
+    makeInterval: (fn) => {
+      fire = fn;
       return () => undefined;
     },
   };
   await start(deps, pi);
+  await pi.handlers.tool_result?.(
+    {
+      toolName: "research_submit",
+      isError: false,
+      content: [{ type: "text", text: JOB }],
+    } as never,
+    createCtx(pi) as never,
+  );
+  await settle();
+
+  assert.equal(pi.sent.length, 1);
+  assert.ok((pi.sent[0]?.content ?? "").includes("cannot read the research database: locked db"));
+  assert.ok((pi.statusCalls.at(-1)?.text ?? "").includes("research: watch error"));
+  assert.ok((pi.statusCalls.at(-1)?.text ?? "").includes("research: 1 queued"));
+
+  fire?.();
+  await settle();
+  assert.equal(pi.sent.length, 1);
+
+  failing = false;
+  fire?.();
+  await settle();
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 queued");
+
+  failing = true;
+  fire?.();
+  await settle();
+  assert.equal(pi.sent.length, 2);
+});
+
+test("the footer follows a job from queued to running to done, then polling stops", async () => {
+  const pi = createFakePi();
+  let rows: JobRow[] = [];
+  let fire: (() => void) | undefined;
+  let arms = 0;
+  let stops = 0;
+  const deps: DurableWatchDeps = {
+    queryJobs: async () => rows,
+    makeInterval: (fn) => {
+      arms += 1;
+      fire = fn;
+      return () => {
+        stops += 1;
+      };
+    },
+  };
+  await start(deps, pi);
+  const submit = async (jobId: string): Promise<void> => {
+    await pi.handlers.tool_result?.(
+      {
+        toolName: "research_submit",
+        isError: false,
+        content: [{ type: "text", text: jobId }],
+      } as never,
+      createCtx(pi) as never,
+    );
+    await settle();
+  };
+  await submit(JOB);
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 queued");
+  assert.equal(arms, 1);
+
+  rows = [row(JOB, "running", "topic", 2)];
+  fire?.();
+  await settle();
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 running (step 2)");
+
+  rows = [row(JOB, "terminal", "topic", 3, { status: "completed" })];
+  fire?.();
+  await settle();
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 done");
+  assert.equal(pi.sent.length, 1);
+  assert.equal(stops, 1);
+
+  rows = [];
+  await submit(OTHER_JOB);
+  assert.equal(arms, 2);
+  assert.equal(pi.statusCalls.at(-1)?.text, " research: 1 queued   research: 1 done");
+});
+
+test("the poll timer is armed on submit and cancelled at shutdown", async () => {
+  const pi = createFakePi();
+  const counts = { armed: 0, stopped: 0 };
+  const deps: DurableWatchDeps = {
+    queryJobs: async () => [],
+    makeInterval: () => {
+      counts.armed += 1;
+      return () => {
+        counts.stopped += 1;
+      };
+    },
+  };
+  await start(deps, pi);
+  assert.equal(counts.armed, 0);
+  await pi.handlers.tool_result?.(
+    {
+      toolName: "research_submit",
+      isError: false,
+      content: [{ type: "text", text: JOB }],
+    } as never,
+    createCtx(pi) as never,
+  );
+  await settle();
+  assert.equal(counts.armed, 1);
   pi.handlers.session_shutdown?.({} as never, createCtx(pi) as never);
-  assert.equal(cancelled, 1);
+  assert.equal(counts.stopped, 1);
 });
 
 test("the footer is untouched without UI", async () => {
@@ -618,6 +745,14 @@ test("a footer that throws never reaches the session", async () => {
 
   durableWatchExtension(deps)(pi as unknown as Pi);
   await pi.handlers.session_start?.({} as never, ctx as never);
+  await pi.handlers.tool_result?.(
+    {
+      toolName: "research_submit",
+      isError: false,
+      content: [{ type: "text", text: JOB }],
+    } as never,
+    ctx as never,
+  );
   await settle();
 
   assert.deepEqual(pi.sent, []);
